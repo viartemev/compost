@@ -997,7 +997,8 @@ def cmd_sync(cat: Catalog, args) -> None:
         print("закоммитил изменения")
     if not git("remote", check=False).stdout.strip():
         return print("remote нет: только локальный коммит")
-    for step in (("pull", "--rebase", "-q"), ("push", "-q")):
+    first = git("rev-parse", "--abbrev-ref", "@{u}", check=False).returncode != 0  # no upstream yet: first push
+    for step in ((("push", "-q", "-u", "origin", "HEAD"),) if first else (("pull", "--rebase", "-q"), ("push", "-q"))):
         r = git(*step, check=False)
         if r.returncode:
             sys.exit(f"git {step[0]} не удался:\n{r.stderr.strip()}")
