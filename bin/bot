@@ -226,6 +226,7 @@ def link_line(i: dict) -> str:
 
 # ---------------------------------------------------------------- review: calibrate the profile on a bulk import
 
+REVIEW_BUTTON = {"drop": "🗑 Не нужно", "summary": "📝 Конспект", "read": "📖 Целиком"}
 TOPIC_BUTTON = {"mine": "👍 Моё", "best": "🎯 Только лучшее", "not-mine": "👎 Не моё", "ok": "✓ Модель права"}
 REVIEW_EVERY = 15  # decisions between calibration hints
 CHECK_SIZE = 20  # random items in a control round; go if the reader agrees with >= 90%
@@ -305,15 +306,16 @@ def send_review(chat: int) -> None:
         return
     it = obj
     m = it.get("meta") or {}
-    desc = m.get("description") or (compost._plain(compost.body_of(it))[:300] if it.get("raw") else "")
-    text, _ = card(it)
-    head = "🎲 <b>Контроль</b>" if kind == "check" else "⚖️ <b>На границе</b>"
-    text = (f"{head}\n{text}" + (f"\n\n{e(desc[:300])}" if desc else "")
-            + "\n\n<i>Модель права (и вердикт, и оценка)? Если нет — нажми верный вердикт. Оценку поправь ответом: "
-              "«9» или «9, потому что…». Любой ответ словами тоже учтётся.</i>"
+    gist = it.get("gist") or re.sub(r"(?m)^#+.*$", "", m.get("description") or (
+        compost._plain(compost.body_of(it))[:400] if it.get("raw") else "")).strip()
+    head, _ = card(it)  # title, type, length, date, the model's verdict and reason
+    title = "🎲 <b>Контроль</b>: случайная ссылка" if kind == "check" else "⚖️ <b>На границе</b>: модель сомневается"
+    text = (f"{title}\n\n{head}" + (f"\n\n<b>О чём:</b> {e(gist[:400])}" if gist else "")
+            + "\n\n<b>Что сделать с этой ссылкой?</b> Кнопка — вердикт (совпал с моделью — значит, она права). "
+              "Оценку поправь ответом «9» или «9, потому что…»."
             + f"\n\n<i>{review_stats()}</i>")
-    buttons = [{"text": "👌 Модель права", "callback_data": f"r:{kind}:ok:{key(it['id'])}"}] + \
-        [{"text": BUTTON[o], "callback_data": f"r:{kind}:{o}:{key(it['id'])}"} for o in BUTTON if o != it["verdict"]]
+    # explicit verdicts: if a re-triage changes the item before the reader answers, the answer still means what it says
+    buttons = [{"text": REVIEW_BUTTON[o], "callback_data": f"r:{kind}:{o}:{key(it['id'])}"} for o in ("drop", "summary", "read")]
     send(chat, text, buttons=buttons, review=kind, target=it["id"])
 
 
@@ -328,7 +330,8 @@ def answer_review(cq: dict, data: str) -> None:
     else:
         _, kind, answer, short = parts
         it = by_key(compost.Catalog(), short)
-        target, label = (it or {}).get("id"), "👌 Модель права" if answer == "ok" else BUTTON[answer]
+        label = REVIEW_BUTTON.get(answer, "👌 как у модели") + (" — как у модели" if it and answer == it.get("verdict") else "")
+        target = (it or {}).get("id")
     if not target:
         send(chat, "⚠️ Не нашёл в базе", mid)
         return

@@ -577,10 +577,11 @@ TRIAGE_SCHEMA = {
             "shelf": {"type": "string", "enum": ["news", "normal", "evergreen"]},
             "topics": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
             "reason": {"type": "string"},
+            "gist": {"type": "string"},
             "kind": {"type": "string", "enum": ["self", "wrapper", "hub"]},
             "follow": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
         },
-        "required": ["id", "verdict", "score", "shelf", "topics", "reason", "kind", "follow"],
+        "required": ["id", "verdict", "score", "shelf", "topics", "reason", "gist", "kind", "follow"],
     }}},
     "required": ["items"],
 }
@@ -671,9 +672,12 @@ def cmd_triage(cat: Catalog, args) -> None:
             it = cat.items.get(v["id"])
             if not it or it not in batch:
                 continue
-            if args.again and it.get("verdict") != v["verdict"]:
-                print(f"  {it['id']}: {it.get('verdict')} {it.get('score')} → {v['verdict']} {v['score']}")
-            it.update(verdict=v["verdict"], score=v["score"], shelf=v["shelf"],
+            if args.again and it.get("verdict") and it["verdict"] != v["verdict"]:
+                if abs(v["score"] - (it.get("score") or 0)) < 2:  # ±1 is model noise at the boundary, not a change
+                    v |= {"verdict": it["verdict"], "score": it.get("score"), "reason": it.get("reason")}
+                else:
+                    print(f"  {it['id']}: {it.get('verdict')} {it.get('score')} → {v['verdict']} {v['score']}")
+            it.update(verdict=v["verdict"], score=v["score"], shelf=v["shelf"], gist=v["gist"],
                       topics=[slug(t, 40) for t in v["topics"]], reason=v["reason"], triaged=TODAY,
                       review_after=review_after(it, v["shelf"]))
             if it["status"] == "captured":
@@ -986,7 +990,12 @@ def cmd_feedback(cat: Catalog, args) -> None:
         if args.kind in ("item", "check"):
             it = cat.items[args.target]
             row["model"] = {k: it.get(k) for k in ("verdict", "score", "reason")}
-            if answer in ("read", "summary", "drop") and answer != it.get("verdict"):
+            if answer == it.get("verdict"):  # the reader picked what the model picked
+                row["answer"] = answer = "ok"
+            if answer == "ok":  # confirmed: re-triage noise must not move it any more
+                it["override"] = True
+                cat.save()
+            elif answer in ("read", "summary", "drop"):
                 it.update(verdict=answer, override=True)
                 if answer == "drop":
                     archive_card(it)
