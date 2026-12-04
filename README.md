@@ -10,7 +10,20 @@ Prompts and wiki prose are in Russian.
 
 - **Tool** (this repo): code, prompts, templates. Nothing personal.
 - **Base**: your data — `profile.md`, `catalog.jsonl`, `raw/`, `wiki/`, `skip-hosts.txt`. Lives in `$COMPOST_HOME`
-  (default `~/compost`), can be its own private git repo. Several people (or several bases) share one tool.
+  (default `~/compost`). Several people (or several bases) share one tool.
+
+The only contract between them is the base layout. The base never contains code; the tool never contains a
+profile, links or notes (a pre-commit hook checks it). `AGENTS.md` in a base is the one file the tool owns there:
+`compost init` refreshes it after you update the tool.
+
+Keep the base in its own **private** git repo:
+
+```sh
+cd ~/compost && git init && git remote add origin git@github.com:<you>/<base-repo>.git
+compost sync                 # commit, pull --rebase, push; runs under the catalog lock
+```
+
+Let one machine write (the one running the bot); others `git pull` to read. `catalog.jsonl` does not merge well.
 
 ## Setup
 

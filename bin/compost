@@ -957,23 +957,51 @@ READ_ONLY = {"status", "pending", "due", "report"}
 
 
 def cmd_init(args) -> None:
-    """Create a base: folders, profile skeleton, agent instructions. Existing files are left alone."""
+    """Create or upgrade a base. AGENTS.md belongs to the tool and is refreshed; the reader's files are left alone."""
     base = Path(args.dir).expanduser().resolve() if args.dir else ROOT
     for d in ("inbox", "raw", "wiki/sources", "wiki/topics", "wiki/_archive", "reports"):
         (base / d).mkdir(parents=True, exist_ok=True)
     tpl = TOOL / "templates"
-    for src, dst in (("AGENTS.md", "AGENTS.md"), ("profile.md", "profile.md"), ("skip-hosts.txt", "skip-hosts.txt"),
+    agents = base / "AGENTS.md"
+    if not agents.exists() or agents.read_text() != (tpl / "AGENTS.md").read_text():
+        print(f"  {'~' if agents.exists() else '+'} AGENTS.md")
+        shutil.copy(tpl / "AGENTS.md", agents)
+    for src, dst in (("profile.md", "profile.md"), ("skip-hosts.txt", "skip-hosts.txt"),
                      ("gitignore", ".gitignore"), ("index.md", "wiki/index.md")):
         if not (base / dst).exists():
             shutil.copy(tpl / src, base / dst)
             print(f"  + {dst}")
-    for f, text in (("CLAUDE.md", "@AGENTS.md\n"), ("wiki/log.md", "# Лог\n\n")):
+    for f, text in (("CLAUDE.md", "@AGENTS.md\n"), ("wiki/log.md", "# Лог\n\n"), ("inbox/.gitkeep", "")):
         if not (base / f).exists():
             (base / f).write_text(text)
             print(f"  + {f}")
     env = "" if base == Path.home() / "compost" else f"COMPOST_HOME={base} "
     print(f"\nБаза: {base}\nДальше:\n  {env}compost profile     # интервью → profile.md\n"
           f"  {env}compost-bot           # Telegram-бот (токен в ~/.config/compost/bot.env)")
+
+
+def cmd_sync(cat: Catalog, args) -> None:
+    """Commit the base and sync it with its git remote. Runs under the catalog lock, so it never commits a half-done
+    pipeline; still, keep one writing machine at a time: catalog.jsonl does not merge well."""
+    def git(*a, check=True):
+        return subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True, check=check)
+    if git("rev-parse", "--git-dir", check=False).returncode:
+        sys.exit(f"{ROOT} не git-репозиторий: git init, затем git remote add origin <приватный репозиторий>")
+    git("add", "-A")
+    if git("diff", "--cached", "--quiet", check=False).returncode:
+        n = sum(1 for i in cat.items.values() if i.get("status") == "ingested")
+        r = git("commit", "-q", "-m", f"sync {dt.datetime.now():%Y-%m-%d %H:%M}: {len(cat.items)} items, {n} cards",
+                check=False)
+        if r.returncode:  # e.g. commit signing failed: report, never bypass it
+            sys.exit(f"commit не удался:\n{r.stderr.strip()}")
+        print("закоммитил изменения")
+    if not git("remote", check=False).stdout.strip():
+        return print("remote нет: только локальный коммит")
+    for step in (("pull", "--rebase", "-q"), ("push", "-q")):
+        r = git(*step, check=False)
+        if r.returncode:
+            sys.exit(f"git {step[0]} не удался:\n{r.stderr.strip()}")
+    print("синхронизировал с remote")
 
 
 def cmd_profile(args) -> None:
@@ -989,6 +1017,7 @@ def main() -> None:
     p = sub.add_parser("init", help="create a base (default $COMPOST_HOME or ~/compost)")
     p.add_argument("dir", nargs="?")
     sub.add_parser("profile", help="interview with Claude → profile.md")
+    sub.add_parser("sync", help="commit the base and pull/push its git remote")
     sub.add_parser("intake", help="inbox/* → catalog (extract, normalise, dedupe URLs)")
     p = sub.add_parser("pipeline", help="intake, then capture + triage until nothing new")
     p.set_defaults(retry=False, type=None, limit=None, workers=8, batch=25, model="haiku", again=False, ids=[])
@@ -1034,7 +1063,7 @@ def main() -> None:
     cat = Catalog()
     {"intake": cmd_intake, "pipeline": cmd_pipeline, "capture": cmd_capture, "triage": cmd_triage, "set": cmd_set, "summarize": cmd_summarize, "pending": cmd_pending,
      "done": cmd_done, "due": cmd_due, "refresh": cmd_refresh, "keep": cmd_keep, "archive": cmd_archive, "queue": cmd_queue, "status": cmd_status, "report": cmd_report,
-     "import-safari": cmd_import_safari}[args.cmd](cat, args)
+     "import-safari": cmd_import_safari, "sync": cmd_sync}[args.cmd](cat, args)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,26 @@
+#!/bin/sh
+# Keeps personal data out of this public repo. Enable once per clone: git config core.hooksPath .githooks
+set -e
+
+if command -v gitleaks >/dev/null; then
+  gitleaks git --pre-commit --staged --no-banner --redact --log-level error || {
+    echo "pre-commit: gitleaks found a secret in staged changes"; exit 1; }
+fi
+
+# Base files belong to a base ($COMPOST_HOME), never to the tool.
+bad=$(git diff --cached --name-only --diff-filter=AM |
+  grep -E '^(profile\.md|catalog\.jsonl|skip-hosts\.txt|raw/|wiki/|inbox/|\.bot-state\.json)' || true)
+[ -z "$bad" ] || { echo "pre-commit: base files staged in the tool repo:"; echo "$bad"; exit 1; }
+
+# Strings from the local base that must not appear in the tool: own domains from skip-hosts.txt, the bot owner id.
+base="${COMPOST_HOME:-$HOME/compost}"
+added=$(git diff --cached -U0 | grep '^+' | grep -v '^+++' || true)
+{
+  [ -f "$base/skip-hosts.txt" ] && grep -vE '^[[:space:]]*(#|\.|$)' "$base/skip-hosts.txt"
+  [ -f "$HOME/.config/compost/bot.env" ] && sed -n 's/^TELEGRAM_OWNER_ID=//p' "$HOME/.config/compost/bot.env"
+} | while read -r s; do
+  [ -n "$s" ] || continue
+  if printf '%s\n' "$added" | grep -qiF -- "$s"; then
+    echo "pre-commit: staged changes contain a private string from your base (skip-hosts.txt or bot.env)"; exit 1
+  fi
+done

@@ -17,6 +17,9 @@ Code and prompts for compost; see README.md. User data lives in a separate *base
 - Nothing personal in this repo: no profile, catalog, captures, tokens, chat ids, employer domains. Personal
   preferences go to the base's `profile.md` (calibration examples included), host lists to `skip-hosts.txt`.
 - Prompts stay generic: they describe how to judge against *a* profile, not what this reader likes.
+- `.githooks/pre-commit` blocks secrets, base files and private strings of the local base (own domains from
+  `skip-hosts.txt`, the bot owner id). Enable once per clone: `git config core.hooksPath .githooks`.
+- `templates/AGENTS.md` is owned by the tool: `compost init` refreshes it in existing bases.
 - Code, comments, commits in English; prompts and user-facing messages in Russian.
 - Check a change on a throwaway base: `COMPOST_HOME=$(mktemp -d) compost init` → drop a URL into `inbox/` →
   `compost pipeline` → `compost summarize`.

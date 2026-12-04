@@ -4,6 +4,8 @@ Personal knowledge base built from a backlog of open tabs, tweets, videos and re
 (pattern: Karpathy's "LLM Wiki"). Goal: zero open tabs; keep only what is still relevant;
 the wiki replaces re-reading.
 
+<!-- Owned by the compost tool: `compost init` overwrites this file. Personal rules go to profile.md. -->
+
 This folder is a *base* (the reader's data). The tool is the `compost` command (a separate repo with the code and
 the prompts `prompts/triage.md`, `prompts/summarize.md`); it works on the base in `$COMPOST_HOME`, default `~/compost`.
 
@@ -22,6 +24,7 @@ the prompts `prompts/triage.md`, `prompts/summarize.md`); it works on the base i
 | `wiki/_archive/` | stale source cards | `compost archive` |
 | `profile.md` | reader's interests and calibration examples; triage and summarize read it | human, agent (calibrate) |
 | `skip-hosts.txt` | hosts never captured (e.g. corporate) | human |
+| `AGENTS.md` | these instructions, refreshed by `compost init` | the tool |
 
 Item types: `article`, `github`, `youtube`, `x`. Statuses: `new → captured | failed | skipped → triaged → ingested → archived`
 (`ingested` = the source card exists; `woven` date = the agent has merged it into topic pages).
@@ -46,6 +49,7 @@ compost triage               # claude -p (haiku) verdicts by prompts/triage.md +
 compost report               # HTML for human review → `compost set <id> <verdict> ...`
 compost summarize [ids]      # claude -p (sonnet) source cards for read/summary items → wiki/sources/
 compost status
+compost sync                 # commit the base, pull --rebase, push (one writing machine at a time)
 ```
 
 ## Telegram bot
