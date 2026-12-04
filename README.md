@@ -55,3 +55,7 @@ and summary; reply to a card to discuss the source; plain text is a question to 
 
 Topic pages (`wiki/topics/`) are written by an agent in the base folder following the base's `AGENTS.md`
 (`compost pending`, then `compost done`).
+
+## License
+
+MIT
