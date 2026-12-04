@@ -9,6 +9,8 @@
 - a reply to a card     -> conversation about that source, full text in context; replies continue the session
 - plain text, no links  -> question to the whole wiki (agentic search over wiki/ and raw/)
 - /find words           -> instant keyword search; /s_<key> opens a card
+- /review               -> calibration after a bulk import: topics, boundary items, a random check; /calibrate folds
+                           the answers into profile.md and re-triages
 Only TELEGRAM_OWNER_ID is served. Config: ~/.config/compost/bot.env (TELEGRAM_BOT_TOKEN, TELEGRAM_OWNER_ID).
 
   compost-bot            run (long polling) for the base in $COMPOST_HOME (default ~/compost)
@@ -222,6 +224,147 @@ def link_line(i: dict) -> str:
             f' · /s_{key(i["id"])}')
 
 
+# ---------------------------------------------------------------- review: calibrate the profile on a bulk import
+
+TOPIC_BUTTON = {"mine": "👍 Моё", "best": "🎯 Только лучшее", "not-mine": "👎 Не моё", "ok": "✓ Модель права"}
+REVIEW_EVERY = 15  # decisions between calibration hints
+CHECK_SIZE = 20  # random items in a control round; go if the reader agrees with >= 90%
+
+
+def review_pool(cat) -> list[dict]:
+    """Triaged items without a card and without a manual verdict: what a bulk import leaves to calibrate on."""
+    return [i for i in cat.items.values() if i["status"] == "triaged" and i.get("verdict") and not i.get("override")]
+
+
+def first_topic(i: dict) -> str | None:
+    return (i.get("topics") or [None])[0]
+
+
+def next_review(cat) -> tuple[str, object] | None:
+    """Most informative next question: big topics first, then the decision boundary, then a random control round."""
+    fb = compost.read_feedback()
+    seen = {r["target"] for r in fb}
+    pool = [i for i in review_pool(cat) if i["id"] not in seen]
+    sizes: dict[str, int] = {}
+    for i in review_pool(cat):
+        if t := first_topic(i):
+            sizes[t] = sizes.get(t, 0) + 1
+    # topics of links the reader already sent or judged are calibrated; ask about the new ones
+    known = {t for i in cat.items.values() if i["status"] == "ingested" or i.get("override") for t in i.get("topics") or []}
+    topics = sorted((t for t, n in sizes.items() if n >= 2 and t not in seen | known), key=lambda t: -sizes[t])
+    if topics:
+        return "topic", topics[0]
+    edge = [i for i in pool if 4 <= (i.get("score") or 0) <= 6 or i["verdict"] == "read"
+            or (i["verdict"] == "drop" and (i.get("meta") or {}).get("stars", 0) >= 1000)]
+    if edge:
+        return "item", min(edge, key=lambda i: abs((i.get("score") or 0) - 5))
+    checks = [r for r in fb if r["kind"] == "check" and not r.get("applied")]
+    if pool and len(checks) < CHECK_SIZE:
+        return "check", pool[int(hashlib.sha1(pool[0]["id"].encode()).hexdigest(), 16) % len(pool)]
+    return None
+
+
+def review_stats() -> str:
+    fb = [r for r in compost.read_feedback() if not r.get("applied")]
+    checks = [r for r in fb if r["kind"] == "check"]
+    line = f"Решений с последней калибровки: {len(fb)}"
+    if checks:
+        ok = sum(r["answer"] == "ok" for r in checks)
+        line += f" · контроль: согласен {ok} из {len(checks)} ({100 * ok // len(checks)}%)"
+    return line
+
+
+def send_review(chat: int) -> None:
+    cat = compost.Catalog()
+    nxt = next_review(cat)
+    e = html.escape
+    if not nxt:
+        fb = [r for r in compost.read_feedback() if r["kind"] == "check" and not r.get("applied")]
+        ok = sum(r["answer"] == "ok" for r in fb)
+        kept = [i for i in cat.items.values() if i["status"] == "triaged" and i.get("verdict") in ("read", "summary")]
+        if fb and ok * 10 >= len(fb) * 9:
+            send(chat, f"✅ Контроль пройден: согласен {ok} из {len(fb)}. Профиль готов.\nКонспекты для {len(kept)} "
+                       f"оставленных ссылок обойдутся примерно в ${len(kept) * 0.06:.0f}.",
+                 buttons=[{"text": f"📝 Сделать {len(kept)} конспектов", "callback_data": "sum:all"}])
+        elif fb:
+            send(chat, f"Контроль: согласен {ok} из {len(fb)} — меньше 90%. /calibrate учтёт поправки и пересортирует, "
+                       "потом /review — новый круг.")
+        else:
+            send(chat, "Разбирать нечего: новых ссылок без конспекта нет.")
+        return
+    kind, obj = nxt
+    if kind == "topic":
+        items = sorted((i for i in review_pool(cat) if first_topic(i) == obj), key=lambda i: -(i.get("score") or 0))
+        keep = sum(i["verdict"] != "drop" for i in items)
+        sample = items[:4] + [i for i in items[4:] if i["verdict"] == "drop"][:2]
+        text = (f"🧭 <b>Тема {e(obj)}</b>: {len(items)} ссылок, модель оставила {keep}, в мусор {len(items) - keep}\n\n"
+                + "\n".join(link_line(i) + f" · {i.get('score')}" for i in sample)
+                + "\n\n<i>Это тебе интересно? Ответь на сообщение, если хочешь пояснить.</i>")
+        buttons = [{"text": t, "callback_data": f"t:{a}:{key(obj)}"} for a, t in TOPIC_BUTTON.items()]
+        send(chat, text + f"\n\n<i>{review_stats()}</i>", buttons=buttons, review="topic", target=obj)
+        return
+    it = obj
+    m = it.get("meta") or {}
+    desc = m.get("description") or (compost._plain(compost.body_of(it))[:300] if it.get("raw") else "")
+    text, _ = card(it)
+    head = "🎲 <b>Контроль</b>" if kind == "check" else "⚖️ <b>На границе</b>"
+    text = f"{head}\n{text}" + (f"\n\n{e(desc[:300])}" if desc else "") + \
+        "\n\n<i>Верно? Ответь на сообщение, чтобы объяснить почему.</i>" + f"\n\n<i>{review_stats()}</i>"
+    buttons = [{"text": "✅ Верно", "callback_data": f"r:{kind}:ok:{key(it['id'])}"}] + \
+        [{"text": BUTTON[o], "callback_data": f"r:{kind}:{o}:{key(it['id'])}"} for o in BUTTON if o != it["verdict"]]
+    send(chat, text, buttons=buttons, review=kind, target=it["id"])
+
+
+def answer_review(cq: dict, data: str) -> None:
+    msg = cq["message"]
+    chat, mid = msg["chat"]["id"], msg["message_id"]
+    parts = data.split(":")
+    if parts[0] == "t":
+        _, answer, short = parts
+        target = next((t for i in compost.Catalog().items.values() for t in (i.get("topics") or []) if key(t) == short), None)
+        kind, label = "topic", TOPIC_BUTTON[answer]
+    else:
+        _, kind, answer, short = parts
+        it = by_key(compost.Catalog(), short)
+        target, label = (it or {}).get("id"), "✅ Верно" if answer == "ok" else BUTTON[answer]
+    if not target:
+        send(chat, "⚠️ Не нашёл в базе", mid)
+        return
+    compost_cmd("feedback", kind, target, answer)
+    log(f"review {kind} {target}: {answer}")
+    try:
+        tg("editMessageReplyMarkup", chat_id=chat, message_id=mid,
+           reply_markup={"inline_keyboard": [[{"text": f"Записал: {label}", "callback_data": "noop"}]]})
+    except RuntimeError as e:
+        log("edit failed:", e)
+    fb = [r for r in compost.read_feedback() if not r.get("applied")]
+    if len(fb) % REVIEW_EVERY == 0:
+        send(chat, f"Набралось {len(fb)} решений. /calibrate — обновить профиль и пересортировать, или /review дальше.")
+        return
+    send_review(chat)
+
+
+def calibrate(chat: int) -> None:
+    tg("sendChatAction", chat_id=chat, action="typing")
+    before = {i["id"]: i.get("verdict") for i in review_pool(compost.Catalog())}
+    out = compost_cmd("calibrate")
+    if "нет новых" in out:
+        send(chat, "Новых поправок нет: сначала /review.")
+        return
+    compost_cmd("triage", "--again")
+    after = {i["id"]: i.get("verdict") for i in review_pool(compost.Catalog())}
+    moved = sum(1 for k, v in after.items() if before.get(k) not in (None, v))
+    send(chat, f"<b>Профиль обновлён</b>\n<pre>{html.escape(out.strip())}</pre>\n\nПересортировал: поменялся вердикт у "
+               f"{moved} ссылок. /review — следующий круг; в конце будет контроль на {CHECK_SIZE} случайных.")
+
+
+def summarize_all(chat: int) -> None:
+    send(chat, "Делаю конспекты, это надолго. Напишу, когда закончу.")
+    out = compost_cmd("summarize", timeout=4 * 3600)
+    n = out.count("✓")
+    send(chat, f"Готово: {n} конспектов. /queue — что читать целиком, /find — поиск.")
+
+
 # ---------------------------------------------------------------- work
 
 
@@ -271,7 +414,7 @@ def override(cq: dict, verdict: str, short: str) -> None:
         send(chat, "⚠️ Не нашёл эту ссылку в базе", mid)
         return
     old = it.get("verdict")
-    compost_cmd("set", it["id"], verdict)
+    compost_cmd("feedback", "item", it["id"], verdict)  # applies the verdict and keeps it for calibration
     log(f"override {it['id']}: {old} -> {verdict}")
     if verdict != "drop" and not it.get("page"):
         compost_cmd("summarize", it["id"])
@@ -344,7 +487,8 @@ HELP = ("<b>Как пользоваться</b>\n\n"
         "💬 <b>Ответ на карточку</b> — обсудим этот источник, у меня будет его полный текст. Отвечай на мои ответы, "
         "чтобы продолжить разговор.\n"
         "❓ <b>Вопрос текстом</b> без ссылки — отвечу по всей базе.\n\n"
-        "/find слова — быстрый поиск по базе\n/queue — что прочитать целиком\n/status — состояние базы")
+        "/find слова — быстрый поиск по базе\n/queue — что прочитать целиком\n/status — состояние базы\n"
+        "/review — разбор после массовой загрузки: темы, спорные ссылки, контроль\n/calibrate — обновить профиль по разбору")
 
 
 def urls_of(msg: dict) -> list[str]:
@@ -371,7 +515,7 @@ def reply_context(msg: dict) -> dict | None:
     return None
 
 
-def on_message(msg: dict, pending: list, chat_pool: ThreadPoolExecutor) -> bool:
+def on_message(msg: dict, pending: list, chat_pool: ThreadPoolExecutor, work_pool: ThreadPoolExecutor) -> bool:
     """Returns True if links were queued for the pipeline."""
     chat, mid = msg["chat"]["id"], msg["message_id"]
     text = (msg.get("text") or "").strip()
@@ -391,12 +535,22 @@ def on_message(msg: dict, pending: list, chat_pool: ThreadPoolExecutor) -> bool:
     if cmd == "/find":
         find(chat, mid, arg)
         return False
+    if cmd == "/review":
+        work_pool.submit(job, send_review, chat)
+        return False
+    if cmd == "/calibrate":
+        work_pool.submit(job, calibrate, chat)
+        return False
     if cmd.startswith("/s_"):
         it = by_key(compost.Catalog(), cmd[3:])
         send_card(chat, it, mid) if it else send(chat, "Не нашёл", mid)
         return False
 
     if (ctx := reply_context(msg)) is not None:
+        if ctx.get("review") and text:  # the reason behind a review answer: the most useful calibration signal
+            work_pool.submit(job, compost_cmd, "feedback", "why", ctx["target"], text)
+            tg("setMessageReaction", chat_id=chat, message_id=mid, reaction=[{"type": "emoji", "emoji": "✍"}])
+            return False
         if not text:
             send(chat, "Напиши вопрос текстом", mid)
             return False
@@ -447,6 +601,8 @@ def run() -> None:
     tg("setMyCommands", commands=[{"command": "find", "description": "поиск по базе"},
                                   {"command": "queue", "description": "что прочитать целиком"},
                                   {"command": "status", "description": "состояние базы"},
+                                  {"command": "review", "description": "разбор: калибровка профиля"},
+                                  {"command": "calibrate", "description": "обновить профиль по разбору"},
                                   {"command": "help", "description": "как пользоваться"}])
     work = ThreadPoolExecutor(max_workers=1)  # pipeline and verdict overrides: in order, they write the catalog
     chat_pool = ThreadPoolExecutor(max_workers=2)  # conversations: read-only, must not wait behind the pipeline
@@ -471,15 +627,23 @@ def run() -> None:
                     if not owner:
                         log(f"pairing request from id={uid} @{msg.get('from', {}).get('username')}")
                         send(msg["chat"]["id"], f"Бот ещё не привязан. Твой id: <code>{uid}</code>")
-                    elif uid == owner and on_message(msg, pending, chat_pool):
+                    elif uid == owner and on_message(msg, pending, chat_pool, work):
                         last = time.time()
                 elif "callback_query" in u:
                     cq = u["callback_query"]
                     if cq["from"]["id"] != owner:
                         continue
-                    _, verdict, short = cq["data"].split(":", 2)
-                    tg("answerCallbackQuery", callback_query_id=cq["id"], text=f"Принял: {BUTTON[verdict]}")
-                    work.submit(job, override, cq, verdict, short)
+                    data = cq["data"]
+                    tg("answerCallbackQuery", callback_query_id=cq["id"], text="Принял")
+                    if data.startswith("v:"):
+                        _, verdict, short = data.split(":", 2)
+                        work.submit(job, override, cq, verdict, short)
+                    elif data.startswith(("r:", "t:")):
+                        work.submit(job, answer_review, cq, data)
+                    elif data == "sum:all":
+                        tg("editMessageReplyMarkup", chat_id=cq["message"]["chat"]["id"],
+                           message_id=cq["message"]["message_id"], reply_markup={"inline_keyboard": []})
+                        work.submit(job, summarize_all, cq["message"]["chat"]["id"])
             except Exception as e:  # noqa: BLE001
                 log("update error:", e)
         if pending and time.time() - last >= DEBOUNCE:

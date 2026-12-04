@@ -39,6 +39,7 @@ INBOX = ROOT / "inbox"
 RAW = ROOT / "raw"
 WIKI = ROOT / "wiki"
 REPORTS = ROOT / "reports"
+FEEDBACK = ROOT / "feedback.jsonl"  # the reader's corrections; `compost calibrate` folds them into profile.md
 TODAY = dt.date.today().isoformat()
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 MAX_BODY = 120_000  # chars kept in raw/ per item
@@ -956,6 +957,91 @@ def cmd_import_safari(cat: Catalog, args) -> None:
 READ_ONLY = {"status", "pending", "due", "report"}
 
 
+# ---------------------------------------------------------------- feedback and calibration
+
+
+def read_feedback() -> list[dict]:
+    return [json.loads(ln) for ln in FEEDBACK.read_text().splitlines() if ln.strip()] if FEEDBACK.exists() else []
+
+
+def cmd_feedback(cat: Catalog, args) -> None:
+    """Record a correction. item/check: answer ok|read|summary|drop (a verdict also applies it, like `set`);
+    topic: answer mine|best|not-mine|ok; why: attach a reason to the last entry for that target."""
+    rows = read_feedback()
+    if args.kind == "why":
+        last = next((r for r in reversed(rows) if r["target"] == args.target), None)
+        if not last:
+            sys.exit(f"нет записи для {args.target}")
+        last["why"] = " ".join(args.rest)
+        last.pop("applied", None)  # a new reason is worth another calibration pass
+    else:
+        answer = args.rest[0]
+        row = {"ts": dt.datetime.now().isoformat(timespec="seconds"), "kind": args.kind, "target": args.target,
+               "answer": answer}
+        if args.kind in ("item", "check"):
+            it = cat.items[args.target]
+            row["model"] = {k: it.get(k) for k in ("verdict", "score", "reason")}
+            if answer in ("read", "summary", "drop") and answer != it.get("verdict"):
+                it.update(verdict=answer, override=True)
+                if answer == "drop":
+                    archive_card(it)
+                refresh_card_meta(it)
+                cat.save()
+                cmd_queue(cat, args)
+        rows.append(row)
+    FEEDBACK.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+    print("записал")
+
+
+CALIBRATE_SCHEMA = {
+    "type": "object",
+    "properties": {"profile": {"type": "string"}, "changes": {"type": "array", "items": {"type": "string"}}},
+    "required": ["profile", "changes"],
+}
+
+
+def describe(it: dict) -> str:
+    m = it.get("meta") or {}
+    bits = [it["type"], *(it.get("topics") or [])[:2]]
+    if it["type"] == "github" and m.get("stars") is not None:
+        bits.append(f"★{m['stars']}")
+    desc = (m.get("description") or "")[:200]
+    return f"{it.get('title') or it['url']} ({', '.join(bits)}){': ' + desc if desc else ''}"
+
+
+def cmd_calibrate(cat: Catalog, args) -> None:
+    """Fold unapplied feedback into profile.md (Sonnet rewrites it; the base's git keeps the diff)."""
+    rows = read_feedback()
+    todo = [r for r in rows if not r.get("applied") and not (r["answer"] == "ok" and not r.get("why"))]
+    if not todo:
+        print("нет новых поправок")
+        return
+    lines = []
+    for r in todo:
+        why = f" Почему: «{r['why']}»." if r.get("why") else ""
+        if r["kind"] == "topic":
+            examples = [i for i in cat.items.values() if r["target"] in (i.get("topics") or [])][:6]
+            ex = "; ".join(f"{i.get('title') or i['url']} [{i.get('verdict')} {i.get('score')}]" for i in examples)
+            lines.append(f"- Тема `{r['target']}` — ответ читателя: {r['answer']}.{why} Примеры: {ex}")
+        else:
+            it, m = cat.items[r["target"]], r.get("model") or {}
+            lines.append(f"- {describe(it)} — модель: {m.get('verdict')} {m.get('score')} «{m.get('reason')}»; "
+                         f"читатель: {r['answer']}.{why}")
+    prompt = ((TOOL / "prompts" / "calibrate.md").read_text() + "\n\n# Текущий профиль\n\n"
+              + (ROOT / "profile.md").read_text() + "\n\n# Поправки читателя\n\n" + "\n".join(lines))
+    res = claude_p(prompt, "sonnet", "Ты редактируешь профиль читателя по его поправкам.", schema=CALIBRATE_SCHEMA)
+    out = res["structured_output"]
+    (ROOT / "profile.md").write_text(out["profile"].strip() + "\n")
+    for r in todo:
+        r["applied"] = TODAY
+    for r in rows:  # "ok" without a reason teaches nothing new; mark it too so it is not re-read
+        r.setdefault("applied", TODAY)
+    FEEDBACK.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+    print(f"профиль обновлён по {len(todo)} поправкам (${res.get('total_cost_usd', 0):.3f}):")
+    for c in out["changes"]:
+        print(f"  - {c}")
+
+
 def cmd_init(args) -> None:
     """Create or upgrade a base. AGENTS.md belongs to the tool and is refreshed; the reader's files are left alone."""
     base = Path(args.dir).expanduser().resolve() if args.dir else ROOT
@@ -1019,6 +1105,11 @@ def main() -> None:
     p.add_argument("dir", nargs="?")
     sub.add_parser("profile", help="interview with Claude → profile.md")
     sub.add_parser("sync", help="commit the base and pull/push its git remote")
+    p = sub.add_parser("feedback", help="record a correction: item|check|topic|why <target> <answer|text...>")
+    p.add_argument("kind", choices=["item", "check", "topic", "why"])
+    p.add_argument("target")
+    p.add_argument("rest", nargs="+")
+    sub.add_parser("calibrate", help="fold feedback into profile.md (Sonnet)")
     sub.add_parser("intake", help="inbox/* → catalog (extract, normalise, dedupe URLs)")
     p = sub.add_parser("pipeline", help="intake, then capture + triage until nothing new")
     p.set_defaults(retry=False, type=None, limit=None, workers=8, batch=25, model="haiku", again=False, ids=[])
@@ -1064,7 +1155,8 @@ def main() -> None:
     cat = Catalog()
     {"intake": cmd_intake, "pipeline": cmd_pipeline, "capture": cmd_capture, "triage": cmd_triage, "set": cmd_set, "summarize": cmd_summarize, "pending": cmd_pending,
      "done": cmd_done, "due": cmd_due, "refresh": cmd_refresh, "keep": cmd_keep, "archive": cmd_archive, "queue": cmd_queue, "status": cmd_status, "report": cmd_report,
-     "import-safari": cmd_import_safari, "sync": cmd_sync}[args.cmd](cat, args)
+     "import-safari": cmd_import_safari, "sync": cmd_sync,
+     "feedback": cmd_feedback, "calibrate": cmd_calibrate}[args.cmd](cat, args)
 
 
 if __name__ == "__main__":

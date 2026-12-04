@@ -24,6 +24,7 @@ the prompts `prompts/triage.md`, `prompts/summarize.md`); it works on the base i
 | `wiki/_archive/` | stale source cards | `compost archive` |
 | `profile.md` | reader's interests and calibration examples; triage and summarize read it | human, agent (calibrate) |
 | `skip-hosts.txt` | hosts never captured (e.g. corporate) | human |
+| `feedback.jsonl` | the reader's corrections (review, card buttons); `compost calibrate` folds them into the profile | `compost feedback` |
 | `AGENTS.md` | these instructions, refreshed by `compost init` | the tool |
 
 Item types: `article`, `github`, `youtube`, `x`. Statuses: `new → captured | failed | skipped → triaged → ingested → archived`
@@ -137,7 +138,13 @@ updated: <YYYY-MM-DD>
 - [[sources/<id>]] — одна строка (score)
 ```
 
-## Calibrate (agent): when the reader disputes a score
+## Calibrate
+
+After a bulk import the bot's `/review` collects corrections into `feedback.jsonl`; `/calibrate` runs `compost calibrate`
+(Sonnet rewrites `profile.md` per the tool's `prompts/calibrate.md`) and `compost triage --again`. Cards are written only
+after the control sample agrees ≥ 90%. Review the profile diff in the base's git after each calibration.
+
+### By hand (agent): when the reader disputes a score in a conversation
 
 1. Check the item: catalog `meta`, the card, the raw text. Find why the model scored it so (missing topic in the
    profile, wrong reading of the source, distrust of metadata).

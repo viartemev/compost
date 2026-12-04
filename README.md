@@ -44,6 +44,21 @@ what counts as junk. Its last section, **Калибровка**, holds examples 
 because X; I want 8 because Y"). Models follow these over the general rubric, so every correction makes the next
 verdicts closer. `compost profile` re-runs the interview and asks you to judge a sample of already triaged links.
 
+## Bulk import without losing calibration
+
+Hundreds of old tabs are a different mix than links you send one by one, and a profile learns only from your
+corrections. So a bulk import is triaged (cheap) but not summarised until the profile agrees with you:
+
+1. Drop the export into `inbox/`, run `compost pipeline` (capture + triage, ≈ $0.001 per link).
+2. In Telegram, `/review` asks the most informative questions first: whole topics ("mine / only the best / not mine"),
+   then items on the decision boundary (scores 4–6, read candidates, popular repos sent to drop), then a random
+   control sample of 20. Reply to any question to say why: that is the strongest signal.
+3. `/calibrate` folds the answers into `profile.md` (`compost calibrate`, Sonnet) and re-triages. Repeat.
+4. When you agree with ≥ 90% of the control sample, the bot offers to write the cards for everything kept.
+
+Every manual verdict (review or card buttons) is stored in `feedback.jsonl` in the base and is never re-triaged.
+Dropped links stay in the catalog, so a later profile can bring them back.
+
 ## Pipeline
 
 ```sh
@@ -53,6 +68,8 @@ compost triage               # claude -p (haiku): verdict, score, topics
 compost summarize            # claude -p (sonnet): source cards → wiki/sources/, final verdict on the full text
 compost pipeline             # intake + capture + triage until nothing new
 compost status | queue | report | set <id> <verdict>
+compost feedback item <id> <verdict|ok> | topic <slug> <mine|best|not-mine|ok> | why <target> <text>
+compost calibrate            # fold feedback into profile.md
 ```
 
 GitHub repos archived or without commits for 6 months are dropped by rule before triage. Costs: triage ≈ $0.001 per
