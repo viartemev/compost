@@ -1,0 +1,57 @@
+# compost
+
+Turns a backlog of read-later links (open tabs, tweets, YouTube, GitHub repos, articles) into a personal LLM wiki
+(Karpathy's "LLM Wiki" pattern): each link is captured, triaged against your profile, summarised into a card, and the
+rest is dropped. A Telegram bot takes new links and lets you discuss a source or ask the whole base.
+
+Prompts and wiki prose are in Russian.
+
+## Tool and base
+
+- **Tool** (this repo): code, prompts, templates. Nothing personal.
+- **Base**: your data — `profile.md`, `catalog.jsonl`, `raw/`, `wiki/`, `skip-hosts.txt`. Lives in `$COMPOST_HOME`
+  (default `~/compost`), can be its own private git repo. Several people (or several bases) share one tool.
+
+## Setup
+
+Requires: [uv](https://docs.astral.sh/uv/), [Claude Code](https://claude.com/claude-code) (`claude -p` does triage and
+summaries), `gh` (authenticated), `yt-dlp`, `pdftotext` (poppler); optional `lightpanda` for JS-only pages.
+
+```sh
+ln -s "$PWD/bin/compost" ~/.local/bin/compost
+ln -s "$PWD/bin/bot" ~/.local/bin/compost-bot
+compost init                 # creates ~/compost (or: compost init <dir>, then export COMPOST_HOME=<dir>)
+compost profile              # interview with Claude → profile.md
+```
+
+## Profile
+
+`profile.md` is what makes the triage yours: who you are, priorities, attention budget (sets the share of `read`),
+what counts as junk. Its last section, **Калибровка**, holds examples where you corrected a score ("model gave 5
+because X; I want 8 because Y"). Models follow these over the general rubric, so every correction makes the next
+verdicts closer. `compost profile` re-runs the interview and asks you to judge a sample of already triaged links.
+
+## Pipeline
+
+```sh
+compost intake               # inbox/* → catalog (normalise, dedupe, skip hosts from skip-hosts.txt)
+compost capture              # fetch content → raw/
+compost triage               # claude -p (haiku): verdict, score, topics
+compost summarize            # claude -p (sonnet): source cards → wiki/sources/, final verdict on the full text
+compost pipeline             # intake + capture + triage until nothing new
+compost status | queue | report | set <id> <verdict>
+```
+
+GitHub repos archived or without commits for 6 months are dropped by rule before triage. Costs: triage ≈ $0.001 per
+link, a card $0.01–0.2.
+
+## Telegram bot
+
+Config in `~/.config/compost/bot.env` (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_OWNER_ID`), never in a repo. `compost-bot` runs
+long polling; `compost-bot install` installs a launchd agent for the current base. Send links → cards with verdict
+and summary; reply to a card to discuss the source; plain text is a question to the whole base; `/find`, `/queue`.
+
+## Wiki weaving
+
+Topic pages (`wiki/topics/`) are written by an agent in the base folder following the base's `AGENTS.md`
+(`compost pending`, then `compost done`).

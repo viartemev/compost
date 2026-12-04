@@ -1,0 +1,517 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Telegram front end for compost.
+
+- a message with links  -> inbox/ -> (30 s debounce) intake, capture, triage, summarize -> a card with the конспект
+- a reply to a card     -> conversation about that source, full text in context; replies continue the session
+- plain text, no links  -> question to the whole wiki (agentic search over wiki/ and raw/)
+- /find words           -> instant keyword search; /s_<key> opens a card
+Only TELEGRAM_OWNER_ID is served. Config: ~/.config/compost/bot.env (TELEGRAM_BOT_TOKEN, TELEGRAM_OWNER_ID).
+
+  compost-bot            run (long polling) for the base in $COMPOST_HOME (default ~/compost)
+  compost-bot install    install as a launchd agent (macOS), restart if already installed
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+COMPOST = Path(__file__).resolve().parent / "compost"
+ENV_FILE = Path.home() / ".config" / "compost" / "bot.env"
+LABEL = "com.compost.bot"
+DEBOUNCE = 30  # seconds of quiet before processing, so a burst of shares becomes one pipeline run
+CHAT_MODEL = "sonnet"
+LIMIT = 3900  # Telegram caps a message at 4096 chars
+
+_loader = importlib.machinery.SourceFileLoader("compost", str(COMPOST))
+_spec = importlib.util.spec_from_loader("compost", _loader)
+compost = importlib.util.module_from_spec(_spec)
+_loader.exec_module(compost)
+ROOT = compost.ROOT  # the base ($COMPOST_HOME)
+STATE = ROOT / ".bot-state.json"  # bot message id -> {"id": catalog id | None, "session": claude session | None}
+
+VERDICT = {"read": "📖 Читать целиком", "summary": "📝 Конспект", "drop": "🗑 В мусор"}
+BUTTON = {"read": "📖 Читать", "summary": "📝 Конспект", "drop": "🗑 Мусор"}
+ICON = {"read": "📖", "summary": "📝", "drop": "🗑"}
+TYPE = {"article": "статья", "github": "github", "youtube": "youtube", "x": "x"}
+TG_FORMAT = ("Формат для Telegram: короткие абзацы, списки через «- », жирный через **, ссылки как [текст](url). "
+             "Без таблиц и без заголовков.")
+SYSTEM_ITEM = ("Ты обсуждаешь с читателем один источник из его базы знаний. Отвечай по-русски, коротко и по делу, "
+               "как толковый коллега. Опирайся на текст источника, цитируй его, когда это помогает. Если ответа в "
+               "тексте нет, но он может быть по ссылкам из источника, открой их через WebFetch; если нужен более "
+               "широкий контекст, используй WebSearch. Всегда говори, откуда факт: из источника, по ссылке (дай её) или "
+               "твоё мнение. " + TG_FORMAT)
+SYSTEM_WIKI = ("Ты отвечаешь на вопросы читателя по его личной базе знаний в текущей папке. Где что лежит: "
+               "wiki/index.md и wiki/topics/*.md — обзоры тем; wiki/sources/*.md — конспекты источников (во frontmatter "
+               "title и url); raw/ — полные тексты, читай только если в конспекте не хватает деталей. Ищи через Grep "
+               "по ключевым словам на русском и английском. Отвечай по-русски, кратко; в конце перечисли использованные "
+               "источники ссылками [название](url). Если в базе ответа нет, скажи прямо и не выдумывай. " + TG_FORMAT)
+
+state_lock = threading.Lock()
+
+
+def log(*a) -> None:
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+
+def load_env() -> None:
+    if ENV_FILE.exists():
+        for line in ENV_FILE.read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+
+
+# ---------------------------------------------------------------- telegram api
+
+
+def tg(method: str, http_timeout: int = 30, **params):
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/{method}",
+        data=json.dumps(params).encode(), headers={"Content-Type": "application/json"})
+    for attempt in range(4):  # the route to Telegram drops TLS connections now and then
+        try:
+            with urllib.request.urlopen(req, timeout=http_timeout) as r:
+                return json.loads(r.read())["result"]
+        except urllib.error.HTTPError as e:  # message only: the request URL contains the token
+            raise RuntimeError(f"{method}: HTTP {e.code} {e.read()[:200]!r}") from None
+        except OSError as e:  # URLError, SSL EOF, timeouts, resets
+            if attempt == 3:
+                raise RuntimeError(f"{method}: {type(e).__name__}: {getattr(e, 'reason', e)}") from None
+            time.sleep(2 * (attempt + 1))
+
+
+def chunks(text: str) -> list[str]:
+    """Split on line boundaries; every line is self-contained HTML, so tags never break."""
+    out, cur = [], ""
+    for line in text.split("\n"):
+        if cur and len(cur) + len(line) + 1 > LIMIT:
+            out.append(cur)
+            cur = ""
+        cur = f"{cur}\n{line}" if cur else line[:LIMIT]
+    return out + [cur] if cur else out
+
+
+def send(chat: int, text: str, reply_to: int | None = None, buttons: list | None = None, **ctx) -> dict:
+    """Send (splitting long text); remember the context of every sent part so replies to it work."""
+    parts = chunks(text) or ["…"]
+    msg = {}
+    for n, part in enumerate(parts):
+        p = {"chat_id": chat, "text": part, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}}
+        if reply_to and n == 0:
+            p["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+        if buttons and n == len(parts) - 1:
+            p["reply_markup"] = {"inline_keyboard": [buttons]}
+        msg = tg("sendMessage", **p)
+        if ctx:
+            remember(msg["message_id"], **ctx)
+    return msg
+
+
+def remember(message_id: int, **ctx) -> None:
+    with state_lock:
+        st = json.loads(STATE.read_text()) if STATE.exists() else {}
+        st[str(message_id)] = ctx
+        if len(st) > 5000:
+            st = dict(sorted(st.items(), key=lambda kv: int(kv[0]))[-4000:])
+        STATE.write_text(json.dumps(st))
+
+
+def recall(message_id: int) -> dict | None:
+    with state_lock:
+        return (json.loads(STATE.read_text()) if STATE.exists() else {}).get(str(message_id))
+
+
+# ---------------------------------------------------------------- rendering
+
+
+def key(iid: str) -> str:  # callback_data is capped at 64 bytes and commands allow [a-z0-9_]; ids are longer
+    return hashlib.sha1(iid.encode()).hexdigest()[:12]
+
+
+def by_key(cat, short: str) -> dict | None:
+    return next((i for i in cat.items.values() if key(i["id"]) == short), None)
+
+
+def md_html(md: str) -> str:
+    """The small Markdown subset our prompts ask for -> Telegram HTML, line by line."""
+    out = []
+    for line in md.strip().splitlines():
+        line = html.escape(line, quote=False)
+        line = re.sub(r"^#{1,6}\s*(.+)$", r"<b>\1</b>", line)
+        line = re.sub(r"^\s*[-*]\s+", "• ", line)
+        line = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", line)
+        line = re.sub(r"`([^`]+)`", r"<code>\1</code>", line)
+        line = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', line)
+        out.append(line)
+    return "\n".join(out)
+
+
+def summary_md(it: dict) -> str:
+    page = ROOT / it["page"] if it.get("page") else None
+    if not page or not page.exists():
+        return ""
+    body = page.read_text().split("\n---\n", 1)[-1].strip()
+    body = re.sub(r"^# .*\n", "", body)  # title is already in the card head
+    return body.split("## Связи")[0].strip()
+
+
+def card(it: dict) -> tuple[str, list | None]:
+    """Text + override buttons for one catalog item."""
+    e = html.escape
+    head = f'<b><a href="{e(it["url"])}">{e((it.get("title") or it["url"])[:150])}</a></b>'
+    bits = [TYPE.get(it["type"], it["type"])]
+    m = it.get("meta") or {}
+    if it["type"] in ("article", "youtube") and m and compost.est_minutes(it):
+        bits.append(f"{compost.est_minutes(it)} мин")
+    if m.get("published") or m.get("pushed"):
+        bits.append(str(m.get("published") or m.get("pushed"))[:10])
+    if it["type"] == "github" and m.get("stars") is not None:
+        bits.append(f"★{m['stars']}")
+    sub = " · ".join(bits)
+    if it["status"] == "skipped":
+        return f"{head}\n{sub}\n⏭ Пропущено: {e(it.get('reason', ''))}", None
+    if it["status"] == "failed":
+        return f"{head}\n{sub}\n⚠️ Не скачалось: {e(it.get('error', ''))}\nПовторю при следующем прогоне.", None
+    if not it.get("verdict"):
+        return f"{head}\n{sub}\n⏳ {it['status']}", None
+    v = it["verdict"]
+    text = f"{head}\n{sub}\n{VERDICT[v]} · {it.get('score', '?')}/10" + (" (вручную)" if it.get("override") else "")
+    if it.get("reason"):
+        text += f"\n<i>{e(it['reason'])}</i>"
+    if summary := summary_md(it):
+        text += "\n\n" + md_html(summary) + "\n\n<i>💬 Ответь на это сообщение, чтобы обсудить</i>"
+    buttons = [{"text": BUTTON[o], "callback_data": f"v:{o}:{key(it['id'])}"} for o in BUTTON if o != v]
+    return text, buttons
+
+
+def send_card(chat: int, it: dict, reply_to: int | None = None, prefix: str = "") -> None:
+    text, buttons = card(it)
+    send(chat, prefix + text, reply_to, buttons, id=it["id"])
+
+
+def read_queue(cat) -> list[dict]:
+    return sorted((i for i in cat.items.values() if i.get("verdict") == "read" and i["status"] in ("triaged", "ingested")),
+                  key=lambda i: (-i.get("score", 0), compost.est_minutes(i)))
+
+
+def hours(minutes: int) -> str:
+    return f"{minutes // 60} ч {minutes % 60} мин" if minutes >= 60 else f"{minutes} мин"
+
+
+def link_line(i: dict) -> str:
+    return (f'{ICON.get(i.get("verdict"), "·")} <a href="{html.escape(i["url"])}">{html.escape((i.get("title") or i["url"])[:70])}</a>'
+            f' · /s_{key(i["id"])}')
+
+
+# ---------------------------------------------------------------- work
+
+
+def compost_cmd(*args: str, timeout: int = 1800) -> str:
+    r = subprocess.run([str(COMPOST), *args], capture_output=True, text=True, timeout=timeout, cwd=ROOT)
+    if r.returncode != 0:
+        raise RuntimeError(f"compost {args[0]}: {(r.stderr or r.stdout).strip()[-300:]}")
+    return r.stdout
+
+
+def job(fn, *args) -> None:
+    """Worker wrapper: exceptions in executor futures are otherwise silent."""
+    try:
+        fn(*args)
+    except Exception:  # noqa: BLE001
+        log("job error:\n" + traceback.format_exc())
+
+
+def process(batch: list[dict]) -> None:
+    ids = [i for b in batch for i in b["ids"]]
+    log(f"pipeline for {len(ids)} links")
+    try:
+        compost_cmd("pipeline")  # intake, capture, triage; plus tweet links, primary sources, hub picks
+        cat = compost.Catalog()
+        ids += [c["id"] for c in cat.items.values() if c.get("parent") in ids and c.get("role") != "context"]
+        compost_cmd("summarize", *ids)  # only kept ones get a конспект; the rest are skipped inside
+    except Exception as e:  # noqa: BLE001 - report to the user, keep the bot alive
+        log("pipeline error:", e)
+        for b in batch:
+            send(b["chat"], f"⚠️ Ошибка обработки: {html.escape(str(e))}", b["msg"])
+    cat = compost.Catalog()
+    for b in batch:
+        for iid in b["ids"]:
+            if it := cat.items.get(iid):
+                send_card(b["chat"], it, b["msg"])
+            parent = cat.items.get(iid) or {}
+            for child in (c for c in cat.items.values() if c.get("parent") == iid and c.get("role") != "context"):
+                where = "ссылка из твита" if parent.get("type") == "x" else "из подборки"
+                send_card(b["chat"], child, b["msg"], prefix=f"↳ {where}\n")
+
+
+def override(cq: dict, verdict: str, short: str) -> None:
+    msg = cq["message"]
+    chat, mid = msg["chat"]["id"], msg["message_id"]
+    it = by_key(compost.Catalog(), short)
+    if not it:
+        send(chat, "⚠️ Не нашёл эту ссылку в базе", mid)
+        return
+    old = it.get("verdict")
+    compost_cmd("set", it["id"], verdict)
+    log(f"override {it['id']}: {old} -> {verdict}")
+    if verdict != "drop" and not it.get("page"):
+        compost_cmd("summarize", it["id"])
+    cat = compost.Catalog()
+    text, buttons = card(cat.items[it["id"]])
+    text += f"\n\n✅ Поменял: {VERDICT.get(old, old)} → {VERDICT[verdict]}"
+    if verdict == "read":
+        q = read_queue(cat)
+        text += f"\nВ очереди «читать целиком»: {len(q)} шт., {hours(sum(compost.est_minutes(i) for i in q))} · /queue"
+    try:
+        if len(text) > LIMIT:
+            raise RuntimeError("too long to edit in place")
+        tg("editMessageText", chat_id=chat, message_id=mid, text=text, parse_mode="HTML",
+           link_preview_options={"is_disabled": True}, reply_markup={"inline_keyboard": [buttons or []]})
+    except RuntimeError as e:  # too long or too old to edit: answer with a fresh card instead
+        log("edit failed:", e)
+        send(chat, text, mid, buttons, id=it["id"])
+
+
+def converse(chat: int, mid: int, question: str, ctx: dict) -> None:
+    """Item conversation (ctx has id) or a wiki question (no id); ctx.session continues an earlier exchange."""
+    tg("sendChatAction", chat_id=chat, action="typing")
+    iid = ctx.get("id")
+    system, tools = (SYSTEM_ITEM, "WebFetch,WebSearch") if iid else (SYSTEM_WIKI, "Read,Grep,Glob")
+    prompt = question
+    if iid and not ctx.get("session"):
+        cat = compost.Catalog()
+        it = cat.items[iid]
+        links = compost.raw_meta(it).get("outlinks") or [["", u] for u in (it.get("meta") or {}).get("links", [])]
+        prompt = (f"# Конспект\n\n{summary_md(it) or '—'}\n\n# Полный текст источника: {it.get('title')} ({it['url']})\n\n"
+                  f"{compost.body_of(it)}\n")
+        for c in compost.context_of(cat, it):
+            prompt += f"\n# Первоисточник: {c.get('title')} ({c['url']})\n\n{compost.body_of(c)[:compost.CONTEXT_CHARS]}\n"
+        if links:
+            prompt += "\n# Ссылки из источника\n\n" + "\n".join(f"- {a} {u}".strip() for a, u in links) + "\n"
+        prompt += f"\n# Вопрос читателя\n\n{question}"
+    res = compost.claude_p(prompt, CHAT_MODEL, system, tools=tools, resume=ctx.get("session"), persist=True)
+    log(f"converse {'item ' + iid if iid else 'wiki'}: ${res.get('total_cost_usd', 0):.3f}")
+    send(chat, md_html(res["result"]), mid, id=iid, session=res["session_id"])
+
+
+def find(chat: int, mid: int, query: str) -> None:
+    # crude stemming so Russian word forms match: "памяти" and "память" share "памя"
+    words = [w[:-2] if len(w) > 5 else w for w in query.lower().split()]
+    if not words:
+        send(chat, "Напиши, что искать: <code>/find память агентов</code>", mid)
+        return
+    hits = []
+    for it in compost.Catalog().items.values():
+        if it["status"] not in ("triaged", "ingested", "archived"):
+            continue
+        hay = " ".join([it.get("title") or "", it["url"], it.get("reason") or "", " ".join(it.get("topics") or [])])
+        if it.get("page") and (ROOT / it["page"]).exists():
+            hay += (ROOT / it["page"]).read_text()
+        if all(w in hay.lower() for w in words):
+            hits.append(it)
+    order = {"read": 0, "summary": 1, "drop": 2}
+    hits.sort(key=lambda i: (order.get(i.get("verdict"), 3), -(i.get("score") or 0)))
+    if not hits:
+        send(chat, "Ничего не нашёл. Можно спросить словами, без /find: поищу по смыслу.", mid)
+        return
+    send(chat, f"<b>Нашёл {len(hits)}</b>\n\n" + "\n".join(link_line(i) for i in hits[:15]), mid)
+
+
+# ---------------------------------------------------------------- handlers
+
+HELP = ("<b>Как пользоваться</b>\n\n"
+        "🔗 <b>Ссылка</b> (статья, твит, YouTube, GitHub; можно пересылать и делиться из приложений) — "
+        "через ~минуту пришлю вердикт и конспект. Кнопками можно поправить вердикт.\n"
+        "💬 <b>Ответ на карточку</b> — обсудим этот источник, у меня будет его полный текст. Отвечай на мои ответы, "
+        "чтобы продолжить разговор.\n"
+        "❓ <b>Вопрос текстом</b> без ссылки — отвечу по всей базе.\n\n"
+        "/find слова — быстрый поиск по базе\n/queue — что прочитать целиком\n/status — состояние базы")
+
+
+def urls_of(msg: dict) -> list[str]:
+    text = msg.get("text") or msg.get("caption") or ""
+    urls = compost.extract_urls(text)
+    for ent in (msg.get("entities") or []) + (msg.get("caption_entities") or []):
+        if ent["type"] == "text_link" and ent["url"] not in urls:
+            urls.append(ent["url"])
+    return urls
+
+
+def reply_context(msg: dict) -> dict | None:
+    """What a reply refers to: remembered context, or the card's title link for cards sent before state existed."""
+    rt = msg.get("reply_to_message")
+    if not rt or not rt.get("from", {}).get("is_bot"):
+        return None
+    if ctx := recall(rt["message_id"]):
+        return ctx
+    cat = compost.Catalog()
+    for u in urls_of(rt):
+        n = compost.normalize(u)
+        if iid := cat.by_url.get(n["url"]) or (n.get("id") if n.get("id") in cat.items else None):
+            return {"id": iid}
+    return None
+
+
+def on_message(msg: dict, pending: list, chat_pool: ThreadPoolExecutor) -> bool:
+    """Returns True if links were queued for the pipeline."""
+    chat, mid = msg["chat"]["id"], msg["message_id"]
+    text = (msg.get("text") or "").strip()
+    cmd, _, arg = text.partition(" ")
+    cmd = cmd.split("@")[0]
+    if cmd in ("/start", "/help"):
+        send(chat, HELP)
+        return False
+    if cmd == "/status":
+        send(chat, f"<pre>{html.escape(compost_cmd('status'))}</pre>")
+        return False
+    if cmd == "/queue":
+        q = read_queue(compost.Catalog())
+        head = f"<b>Читать целиком: {len(q)} шт., {hours(sum(compost.est_minutes(i) for i in q))}</b>\n\n"
+        send(chat, head + "\n".join(f"{hours(compost.est_minutes(i))} · {link_line(i)}" for i in q[:15]) if q else "Очередь пуста")
+        return False
+    if cmd == "/find":
+        find(chat, mid, arg)
+        return False
+    if cmd.startswith("/s_"):
+        it = by_key(compost.Catalog(), cmd[3:])
+        send_card(chat, it, mid) if it else send(chat, "Не нашёл", mid)
+        return False
+
+    if (ctx := reply_context(msg)) is not None:
+        if not text:
+            send(chat, "Напиши вопрос текстом", mid)
+            return False
+        tg("setMessageReaction", chat_id=chat, message_id=mid, reaction=[{"type": "emoji", "emoji": "🤔"}])
+        chat_pool.submit(job, converse, chat, mid, text, ctx)
+        return False
+
+    urls = urls_of(msg)
+    if not urls:
+        if msg.get("forward_origin") or not text:
+            send(chat, "Ссылок не нашёл. Пришли URL или перешли пост со ссылкой.", mid)
+        else:
+            tg("setMessageReaction", chat_id=chat, message_id=mid, reaction=[{"type": "emoji", "emoji": "🤔"}])
+            chat_pool.submit(job, converse, chat, mid, text, {})
+        return False
+
+    cat = compost.Catalog()
+    fresh, ids, notes = [], [], []
+    for u in urls:
+        n = compost.normalize(u)
+        known = cat.items.get(cat.by_url.get(n["url"], "")) or cat.items.get(n.get("id", ""))
+        if known:
+            send_card(chat, known, mid, prefix="↺ Уже есть\n")
+        elif "skip" in n:
+            notes.append(f"⏭ {html.escape(n['skip'])}: {html.escape(n['url'])}")
+        else:
+            fresh.append(u)
+            ids.append(n["id"])
+    if notes:
+        send(chat, "\n".join(notes), mid)
+    if not fresh:
+        return False
+    tmp = compost.INBOX / f".tg-{mid}.tmp"  # one file per message, renamed atomically: no races with intake
+    tmp.write_text("\n".join(fresh) + "\n")
+    tmp.rename(compost.INBOX / f"tg-{time.strftime('%Y%m%d-%H%M%S')}-{mid}.txt")
+    pending.append({"chat": chat, "msg": mid, "ids": ids})
+    tg("setMessageReaction", chat_id=chat, message_id=mid, reaction=[{"type": "emoji", "emoji": "👀"}])
+    return True
+
+
+def run() -> None:
+    load_env()
+    if not os.environ.get("TELEGRAM_BOT_TOKEN"):
+        sys.exit(f"Нет TELEGRAM_BOT_TOKEN: положи его в {ENV_FILE}")
+    owner = int(os.environ.get("TELEGRAM_OWNER_ID") or 0)
+    me = tg("getMe")
+    log(f"bot @{me['username']} started, owner={owner or 'NOT SET'}")
+    tg("setMyCommands", commands=[{"command": "find", "description": "поиск по базе"},
+                                  {"command": "queue", "description": "что прочитать целиком"},
+                                  {"command": "status", "description": "состояние базы"},
+                                  {"command": "help", "description": "как пользоваться"}])
+    work = ThreadPoolExecutor(max_workers=1)  # pipeline and verdict overrides: in order, they write the catalog
+    chat_pool = ThreadPoolExecutor(max_workers=2)  # conversations: read-only, must not wait behind the pipeline
+    pending: list[dict] = []
+    last = 0.0
+    offset = 0
+    while True:
+        wait = 25 if not pending else max(1, int(DEBOUNCE - (time.time() - last)))
+        try:
+            updates = tg("getUpdates", http_timeout=wait + 15, timeout=wait, offset=offset,
+                         allowed_updates=["message", "callback_query"])
+        except Exception as e:  # noqa: BLE001 - network blips: back off and keep polling
+            log("poll error:", e)
+            time.sleep(5)
+            continue
+        for u in updates:
+            offset = u["update_id"] + 1
+            try:
+                if "message" in u:
+                    msg = u["message"]
+                    uid = msg.get("from", {}).get("id")
+                    if not owner:
+                        log(f"pairing request from id={uid} @{msg.get('from', {}).get('username')}")
+                        send(msg["chat"]["id"], f"Бот ещё не привязан. Твой id: <code>{uid}</code>")
+                    elif uid == owner and on_message(msg, pending, chat_pool):
+                        last = time.time()
+                elif "callback_query" in u:
+                    cq = u["callback_query"]
+                    if cq["from"]["id"] != owner:
+                        continue
+                    _, verdict, short = cq["data"].split(":", 2)
+                    tg("answerCallbackQuery", callback_query_id=cq["id"], text=f"Принял: {BUTTON[verdict]}")
+                    work.submit(job, override, cq, verdict, short)
+            except Exception as e:  # noqa: BLE001
+                log("update error:", e)
+        if pending and time.time() - last >= DEBOUNCE:
+            batch, pending[:] = list(pending), []
+            work.submit(job, process, batch)
+
+
+def install() -> None:
+    """Write and (re)load a launchd agent that keeps the bot running."""
+    plist = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+    logf = Path.home() / "Library" / "Logs" / "compost-bot.log"
+    path = ":".join([str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+    plist.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key><array><string>{Path(__file__).resolve()}</string></array>
+  <key>WorkingDirectory</key><string>{ROOT}</string>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{path}</string><key>PYTHONUNBUFFERED</key><string>1</string>
+    <key>COMPOST_HOME</key><string>{ROOT}</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>{logf}</string>
+  <key>StandardErrorPath</key><string>{logf}</string>
+</dict></plist>
+""")
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
+    subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
+    print(f"установлен: {plist}\nлог: {logf}")
+
+
+if __name__ == "__main__":
+    install() if sys.argv[1:] == ["install"] else run()

@@ -1,0 +1,1041 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["trafilatura>=2.0"]
+# ///
+"""compost: read-later links -> raw captures -> triage -> конспекты -> LLM wiki.
+
+The tool (this repo: code, prompts, templates) is separate from a *base* (your data: profile, catalog,
+captures, wiki). The base is $COMPOST_HOME, default ~/compost; create one with `compost init`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+TOOL = Path(__file__).resolve().parent.parent  # code, prompts, templates
+ROOT = Path(os.environ.get("COMPOST_HOME") or Path.home() / "compost").expanduser().resolve()  # the base: user data
+CATALOG = ROOT / "catalog.jsonl"
+INBOX = ROOT / "inbox"
+RAW = ROOT / "raw"
+WIKI = ROOT / "wiki"
+REPORTS = ROOT / "reports"
+TODAY = dt.date.today().isoformat()
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+MAX_BODY = 120_000  # chars kept in raw/ per item
+EXCERPT = 3_000  # chars of body shown to triage
+
+# ---------------------------------------------------------------- catalog
+
+
+class Catalog:
+    """catalog.jsonl: one JSON object per URL, keyed by id. Source of truth for pipeline state."""
+
+    def __init__(self) -> None:
+        self.items: dict[str, dict] = {}
+        self.by_url: dict[str, str] = {}
+        self.lock = threading.Lock()
+        if CATALOG.exists():
+            for line in CATALOG.read_text().splitlines():
+                if line.strip():
+                    it = json.loads(line)
+                    self.items[it["id"]] = it
+                    self.by_url[it["url"]] = it["id"]
+
+    def save(self) -> None:
+        with self.lock:
+            tmp = CATALOG.with_suffix(".tmp")
+            tmp.write_text("".join(json.dumps(i, ensure_ascii=False) + "\n" for i in self.items.values()))
+            tmp.replace(CATALOG)
+
+    def where(self, **kw) -> list[dict]:
+        return [i for i in self.items.values() if all(i.get(k) == v for k, v in kw.items())]
+
+
+os.environ.setdefault("LIGHTPANDA_DISABLE_TELEMETRY", "true")
+MAX_OUTLINKS = 60
+SHARE = re.compile(r"(twitter\.com/intent|x\.com/intent|facebook\.com/shar|linkedin\.com/shar|reddit\.com/submit|"
+                   r"t\.me/share|news\.ycombinator\.com/submit|mailto:|/signin|/login|/careers|/jobs)", re.I)
+
+# ---------------------------------------------------------------- url normalisation
+
+URL_RE = re.compile(r"https?://[^\s<>\"'`\]\[{}|\\^]+")
+TRAILING = ".,;:!?)»”’'\""
+TRACKING = re.compile(
+    r"^(utm_\w+|fbclid|gclid|yclid|dclid|mc_cid|mc_eid|_hs\w+|igshid|ref|ref_src|ref_url|si|spm|trk|lipi|rcm|mkt_tok|sr_share|share_id)$",
+    re.I,
+)
+SECRET = re.compile(r"^(token|access_token|id_token|refresh_token|api_?key|code|sig|signature|auth|password|passwd|secret|session(id)?|otp|magic|invite)$", re.I)
+def _skip_hosts() -> tuple[str, ...]:
+    """Hosts never captured (e.g. corporate ones): <base>/skip-hosts.txt, one per line; a leading dot = any subdomain."""
+    f = ROOT / "skip-hosts.txt"
+    lines = f.read_text().splitlines() if f.exists() else []
+    return tuple(ln.strip().lower() for ln in lines if ln.strip() and not ln.lstrip().startswith("#"))
+
+
+SKIP_HOSTS = _skip_hosts()
+JUNK = [
+    (re.compile(r"^(www\.)?google\.[a-z.]+$"), re.compile(r"^/(search|url|maps)")),
+    (re.compile(r"^(www\.)?(yandex|ya)\.[a-z]+$"), re.compile(r"^/(search|maps)")),
+    (re.compile(r"^(www\.)?bing\.com$"), re.compile(r"^/search")),
+    (re.compile(r"^duckduckgo\.com$"), re.compile(r".*")),
+    (re.compile(r"^(accounts|mail|myaccount)\.google\.com$"), re.compile(r".*")),
+    (re.compile(r"^(localhost|127\.0\.0\.1|0\.0\.0\.0)$"), re.compile(r".*")),
+]
+X_HOSTS = {"x.com", "twitter.com", "mobile.twitter.com", "mobile.x.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com"}
+YT_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "www.youtube-nocookie.com"}
+GH_RESERVED = {"topics", "trending", "collections", "features", "marketplace", "settings", "notifications", "search",
+               "sponsors", "login", "explore", "apps", "pricing", "about", "enterprise", "events", "orgs", "users", "site"}
+
+
+def slug(s: str, n: int = 60) -> str:
+    return re.sub(r"[^a-z0-9._-]+", "-", s.lower()).strip("-")[:n]
+
+
+def short_hash(s: str) -> str:
+    return hashlib.sha1(s.encode()).hexdigest()[:8]
+
+
+def extract_urls(text: str) -> list[str]:
+    out = []
+    for m in URL_RE.finditer(html.unescape(text)):
+        u = m.group(0).rstrip(TRAILING)
+        if u not in out:
+            out.append(u)
+    return out
+
+
+def normalize(raw_url: str) -> dict:
+    """Return {url, type, id} or {skip: reason, url}."""
+    p = urllib.parse.urlsplit(raw_url.strip())
+    if p.username or p.password:
+        return {"skip": "credentials in url", "url": raw_url}
+    host = (p.hostname or "").lower()
+    path = p.path or "/"
+    query = urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+    if any(SECRET.match(k) for k, _ in query):
+        return {"skip": "secret-like query param", "url": f"{p.scheme}://{host}{path}"}
+    if any(host == h.lstrip(".") or host.endswith(h if h.startswith(".") else "." + h) for h in SKIP_HOSTS):
+        return {"skip": "skip-hosts.txt", "url": f"{p.scheme}://{host}{path}"}
+    for hre, pre in JUNK:
+        if hre.match(host) and pre.match(path):
+            return {"skip": "search/service page", "url": f"{p.scheme}://{host}{path}"}
+
+    if host in X_HOSTS or host.startswith("nitter."):
+        m = re.match(r"^/([^/]+)/status(?:es)?/(\d+)", path)
+        if m:
+            user, tid = m.groups()
+            return {"url": f"https://x.com/{user}/status/{tid}", "type": "x", "id": f"x-{tid}"}
+
+    if host in YT_HOSTS:
+        q = dict(query)
+        vid = None
+        if host == "youtu.be":
+            vid = path.strip("/").split("/")[0]
+        elif "v" in q:
+            vid = q["v"]
+        else:
+            m = re.match(r"^/(shorts|live|embed|v)/([\w-]{11})", path)
+            vid = m.group(2) if m else None
+        if vid and re.fullmatch(r"[\w-]{11}", vid):
+            return {"url": f"https://www.youtube.com/watch?v={vid}", "type": "youtube", "id": f"yt-{vid}"}
+
+    if host == "github.com":
+        parts = [x for x in path.split("/") if x]
+        if len(parts) >= 2 and parts[0].lower() not in GH_RESERVED:
+            owner, repo = parts[0], parts[1].removesuffix(".git")
+            deep = "/".join(parts[2:])
+            if deep in ("", "tree/main", "tree/master"):
+                deep = ""
+            base = f"https://github.com/{owner}/{repo}"
+            rid = f"gh-{slug(owner)}--{slug(repo)}"
+            if deep:
+                return {"url": f"{base}/{deep}", "type": "github", "id": f"{rid}-{short_hash(deep)}"}
+            return {"url": base, "type": "github", "id": rid}
+
+    if host == "arxiv.org":
+        m = re.match(r"^/(abs|pdf|html)/([\w.\-/]+?)(v\d+)?(\.pdf)?$", path)
+        if m:
+            return {"url": f"https://arxiv.org/abs/{m.group(2)}", "type": "article", "id": f"a-arxiv-{slug(m.group(2))}"}
+
+    kept = [(k, v) for k, v in query if not TRACKING.match(k)]
+    host_clean = re.sub(r"^(www|m|mobile)\.", "", host)
+    url = urllib.parse.urlunsplit(("https", host, path, urllib.parse.urlencode(kept), ""))
+    return {"url": url, "type": "article", "id": f"a-{slug(host_clean, 30)}-{short_hash(url)}"}
+
+
+def add_url(cat: Catalog, raw_url: str, source: str, parent: str | None = None, role: str | None = None) -> str:
+    n = normalize(raw_url)
+    if n["url"] in cat.by_url:
+        it = cat.items[cat.by_url[n["url"]]]
+        it["seen"] = it.get("seen", 1) + 1
+        return "dup"
+    iid = n.get("id") or f"skip-{short_hash(n['url'])}"
+    if iid in cat.items:  # same id, different url form (e.g. x.com/a vs x.com/b for one tweet)
+        cat.items[iid]["seen"] = cat.items[iid].get("seen", 1) + 1
+        return "dup"
+    it = {"id": iid, "url": n["url"], "type": n.get("type", "skip"), "status": "new", "added": TODAY, "source": source}
+    if parent:
+        it["parent"] = parent
+    if role:  # "context": a primary source read together with its parent, never triaged or carded on its own
+        it["role"] = role
+    if "skip" in n:
+        it.update(status="skipped", reason=n["skip"])
+    cat.items[iid] = it
+    cat.by_url[n["url"]] = iid
+    return it["status"] if it["status"] == "skipped" else "new"
+
+
+# ---------------------------------------------------------------- http helpers
+
+
+class Dead(Exception):
+    """Source is gone (404/410/deleted)."""
+
+
+def http_get(url: str, timeout: int = 30) -> tuple[bytes, str, str]:
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en,ru;q=0.8"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read(20_000_000), r.headers.get("Content-Type", ""), r.geturl()
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            raise Dead(f"HTTP {e.code}") from e
+        raise RuntimeError(f"HTTP {e.code}") from e
+
+
+def run(cmd: list[str], timeout: int = 120) -> str:
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout).strip().splitlines()[-1][:300] if (r.stderr or r.stdout).strip() else f"exit {r.returncode}")
+    return r.stdout
+
+
+def claude_p(prompt: str, model: str, system: str, tools: str = "", resume: str | None = None,
+             persist: bool = False, schema: dict | None = None, timeout: int = 600) -> dict:
+    """One headless Claude call without the user's MCP servers, plugins, hooks and CLAUDE.md.
+
+    Those add ~23k tokens of context to every call; here the prompt carries everything the task needs.
+    """
+    cmd = ["claude", "-p", "--model", model, "--output-format", "json", "--system-prompt", system,
+           "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "", "--tools", tools]
+    if tools:
+        cmd += ["--allowedTools", tools]
+    if resume:
+        cmd += ["--resume", resume]
+    if not persist:
+        cmd.append("--no-session-persistence")
+    if schema:
+        cmd += ["--json-schema", json.dumps(schema)]
+    r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=ROOT)
+    if r.returncode != 0:
+        raise RuntimeError(f"claude -p: {(r.stderr or r.stdout).strip()[-300:]}")
+    return json.loads(r.stdout)
+
+
+# ---------------------------------------------------------------- capture: one function per type
+# Each returns (title, meta, body).
+
+
+def gh_api(path: str, raw: bool = False):
+    cmd = ["gh", "api", path] + (["-H", "Accept: application/vnd.github.raw"] if raw else [])
+    try:
+        out = run(cmd, timeout=60)
+    except RuntimeError as e:
+        if "404" in str(e) or "Not Found" in str(e):
+            return None
+        raise
+    return out if raw else json.loads(out)
+
+
+def capture_github(it: dict) -> tuple[str, dict, str]:
+    parts = urllib.parse.urlsplit(it["url"]).path.strip("/").split("/")
+    owner, repo, deep = parts[0], parts[1], parts[2:]
+    r = gh_api(f"repos/{owner}/{repo}")
+    if r is None:
+        raise Dead("repo not found (deleted or private)")
+    meta = {
+        "repo": r["full_name"], "description": r.get("description"), "stars": r["stargazers_count"],
+        "forks": r["forks_count"], "language": r.get("language"), "topics": r.get("topics", [])[:10],
+        "created": r["created_at"][:10], "pushed": r["pushed_at"][:10], "archived": r["archived"],
+        "license": (r.get("license") or {}).get("spdx_id"), "homepage": r.get("homepage") or None,
+    }
+    rel = gh_api(f"repos/{owner}/{repo}/releases/latest")
+    if rel:
+        meta["release"] = f"{rel['tag_name']} ({rel['published_at'][:10]})"
+    body = []
+    if deep[:1] == ["blob"] and len(deep) >= 3:
+        f = gh_api(f"repos/{owner}/{repo}/contents/{'/'.join(deep[2:])}?ref={deep[1]}", raw=True)
+        if f:
+            body.append(f"## File: {'/'.join(deep[2:])}\n\n{f}")
+    elif deep[:1] in (["issues"], ["pull"]) and len(deep) >= 2 and deep[1].isdigit():
+        iss = gh_api(f"repos/{owner}/{repo}/issues/{deep[1]}")
+        if iss:
+            meta["issue"] = {"title": iss["title"], "state": iss["state"], "comments": iss["comments"], "created": iss["created_at"][:10]}
+            body.append(f"## {deep[0]} #{deep[1]}: {iss['title']}\n\n{iss.get('body') or ''}")
+    is_readme = deep[:1] == ["blob"] and deep[-1].lower().startswith("readme")
+    readme = None if is_readme else gh_api(f"repos/{owner}/{repo}/readme", raw=True)
+    if readme:
+        body.append(f"## README\n\n{readme}")
+    title = r["full_name"] + (f" — {r['description']}" if r.get("description") else "")
+    return title, meta, "\n\n".join(body)
+
+
+def _pick_caption(info: dict) -> dict | None:
+    subs, auto = info.get("subtitles") or {}, info.get("automatic_captions") or {}
+    lang = (info.get("language") or "").split("-")[0]
+    order = [(subs, lang), (subs, "en"), (subs, "ru"), (auto, f"{lang}-orig"), (auto, lang)]
+    order += [(auto, k) for k in auto if k.endswith("-orig")]
+    order += [(auto, "en"), (auto, "ru")]
+    for src, key in order:
+        if key and key in src:
+            for t in src[key]:
+                if t.get("ext") == "json3":
+                    return t | {"lang": key}
+    return None
+
+
+def _fmt_ts(sec: float) -> str:
+    sec = int(sec)
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+
+def capture_youtube(it: dict) -> tuple[str, dict, str]:
+    try:
+        info = json.loads(run(["yt-dlp", "-J", "--skip-download", "--no-warnings", it["url"]], timeout=180))
+    except RuntimeError as e:
+        if re.search(r"unavailable|private video|removed|terminated|does not exist", str(e), re.I):
+            raise Dead(str(e)) from e
+        raise
+    ud = info.get("upload_date") or ""
+    meta = {
+        "channel": info.get("channel") or info.get("uploader"), "published": f"{ud[:4]}-{ud[4:6]}-{ud[6:]}" if ud else None,
+        "duration_min": round((info.get("duration") or 0) / 60), "views": info.get("view_count"),
+        "language": info.get("language"), "chapters": [f"{_fmt_ts(c['start_time'])} {c['title']}" for c in info.get("chapters") or []],
+    }
+    body = [f"## Description\n\n{(info.get('description') or '').strip()}"]
+    if meta["chapters"]:
+        body.append("## Chapters\n\n" + "\n".join(meta["chapters"]))
+    cap = _pick_caption(info)
+    if cap:
+        data, _, _ = http_get(cap["url"], timeout=60)
+        paras, cur, start = [], [], None
+        for ev in json.loads(data).get("events", []):
+            text = "".join(s.get("utf8", "") for s in ev.get("segs", [])).replace("\n", " ").strip()
+            if not text:
+                continue
+            t = ev.get("tStartMs", 0) / 1000
+            if start is None:
+                start = t
+            cur.append(text)
+            if t - start >= 60:
+                paras.append(f"[{_fmt_ts(start)}] " + " ".join(cur))
+                cur, start = [], None
+        if cur:
+            paras.append(f"[{_fmt_ts(start or 0)}] " + " ".join(cur))
+        meta["transcript"] = cap["lang"]
+        body.append("## Transcript\n\n" + "\n\n".join(paras))
+    else:
+        meta["transcript"] = None
+    return info.get("title") or it["url"], meta, "\n\n".join(body)
+
+
+def capture_x(it: dict, cat: Catalog) -> tuple[str, dict, str]:
+    m = re.match(r"https://x\.com/([^/]+)/status/(\d+)", it["url"])
+    data, _, _ = http_get(f"https://api.fxtwitter.com/{m.group(1)}/status/{m.group(2)}")
+    d = json.loads(data)
+    if d.get("code") == 404 or "tweet" not in d:
+        raise Dead(d.get("message") or "tweet not found")
+    t = d["tweet"]
+    a = t.get("author") or {}
+    meta = {
+        "author": f"@{a.get('screen_name')} ({a.get('name')})",
+        "published": dt.datetime.fromtimestamp(t["created_timestamp"], dt.UTC).date().isoformat() if t.get("created_timestamp") else None,
+        "likes": t.get("likes"), "retweets": t.get("retweets"), "views": t.get("views"), "bookmarks": t.get("bookmarks"),
+        "reply_to": t.get("replying_to"),
+    }
+    body = [t.get("text") or ""]
+    if t.get("article"):
+        art = t["article"]
+        body.append(f"## X Article: {art.get('title', '')}\n\n{art.get('preview_text') or ''}")
+    q = t.get("quote")
+    if q:
+        body.append(f"> Quoted @{(q.get('author') or {}).get('screen_name')}:\n> " + (q.get("text") or "").replace("\n", "\n> "))
+    links = [u for u in extract_urls("\n".join(body)) if not re.match(r"https?://(t\.co|x\.com|twitter\.com|pic\.)", u)]
+    for f in ((t.get("raw_text") or {}).get("facets") or []):
+        u = f.get("replacement") or f.get("original")
+        if f.get("type") == "url" and u and u.startswith("http") and u not in links:
+            links.append(u)
+    if links:
+        meta["links"] = links
+        with cat.lock:  # expand linked articles/repos/videos into their own items
+            for u in links:
+                add_url(cat, u, source=f"link in {it['id']}", parent=it["id"])
+    text = (t.get("text") or "").replace("\n", " ")
+    return f"@{a.get('screen_name')}: {text[:100]}", meta, "\n\n".join(body)
+
+
+def pdf_text(data: bytes) -> str:
+    with tempfile.NamedTemporaryFile(suffix=".pdf") as f:
+        f.write(data)
+        f.flush()
+        return run(["pdftotext", "-layout", f.name, "-"], timeout=120)
+
+
+def capture_article(it: dict) -> tuple[str, dict, str]:
+    import warnings
+
+    warnings.filterwarnings("ignore", message="SOCKS support")  # urllib3 import noise; we fetch via urllib
+    import trafilatura
+
+    data, ctype, final = http_get(it["url"])
+    meta: dict = {"final_url": final} if final.rstrip("/") != it["url"].rstrip("/") else {}
+    if "pdf" in ctype or data[:5] == b"%PDF-":
+        text = pdf_text(data)
+        meta["format"] = "pdf"
+        title = next((ln.strip() for ln in text.splitlines() if ln.strip()), it["url"])[:200]
+        return title, meta, text
+    md = trafilatura.extract(data, url=final, output_format="markdown", include_tables=True, include_comments=False)
+    if not md or len(md) < 200:  # JS-rendered page: render it in a headless browser and extract again
+        data = run(["lightpanda", "fetch", "--dump", "html", "--wait-until", "networkidle", final], timeout=90).encode()
+        md = trafilatura.extract(data, url=final, output_format="markdown", include_tables=True, include_comments=False)
+        meta["rendered"] = True
+    # dates from page markup only: the content heuristics happily return a cited paper's date
+    m = trafilatura.extract_metadata(data, default_url=final, date_config={"extensive_search": False, "original_date": True})
+    linked = trafilatura.extract(data, url=final, output_format="markdown", include_links=True) or ""
+    page = urllib.parse.urldefrag(final)[0].rstrip("/")
+    out: dict[str, str] = {}
+    for anchor, u in re.findall(r"\[([^\]]*)\]\((https?://[^)\s]+)\)", linked):
+        if urllib.parse.urldefrag(u)[0].rstrip("/") != page and not SHARE.search(u) and u not in out:
+            out[u] = anchor.strip()[:100]
+    if out:  # main-content links only (trafilatura drops nav/footers); kept in raw/, not in the catalog
+        meta["outlinks"] = [[a, u] for u, a in list(out.items())[:MAX_OUTLINKS]]
+    if m:
+        meta |= {k: v for k, v in {"author": m.author, "published": m.date, "site": m.sitename, "description": m.description}.items() if v}
+    if it["url"].startswith("https://arxiv.org/abs/"):  # abs page = metadata; the paper itself is the PDF
+        md = pdf_text(http_get(it["url"].replace("/abs/", "/pdf/"), timeout=60)[0])
+        meta["format"] = "pdf"
+    if not md or len(md) < 200:
+        raise RuntimeError("empty extract (JS-only page, paywall or login wall)")
+    return (m.title if m and m.title else it["url"]), meta, md
+
+
+def write_raw(it: dict, title: str, meta: dict, body: str) -> Path:
+    path = RAW / it["type"] / f"{it['id']}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    head = {"id": it["id"], "url": it["url"], "type": it["type"], "title": title, "captured": TODAY} | meta
+    fm = "\n".join(f"{k}: {json.dumps(v, ensure_ascii=False)}" for k, v in head.items())
+    if len(body) > MAX_BODY:
+        body = body[:MAX_BODY] + f"\n\n[truncated: {len(body)} chars total]"
+    path.write_text(f"---\n{fm}\n---\n\n{body}\n")
+    return path
+
+
+def capture_one(cat: Catalog, it: dict) -> None:
+    try:
+        if it["type"] == "github":
+            title, meta, body = capture_github(it)
+        elif it["type"] == "youtube":
+            title, meta, body = capture_youtube(it)
+        elif it["type"] == "x":
+            title, meta, body = capture_x(it, cat)
+        else:
+            title, meta, body = capture_article(it)
+        path = write_raw(it, title, meta, body)
+        meta.pop("outlinks", None)
+        with cat.lock:
+            it.update(status="context" if it.get("role") == "context" else "captured", title=title, meta=meta,
+                      raw=str(path.relative_to(ROOT)), chars=len(body), captured=TODAY)
+            it.pop("error", None)
+        print(f"  ✓ {it['id']:<40} {title[:70]}")
+    except Dead as e:
+        with cat.lock:
+            it.update(status="skipped", reason=f"dead: {e}"[:200])
+        print(f"  † {it['id']:<40} {e}")
+    except Exception as e:  # noqa: BLE001 - record and move on; retried with --retry
+        with cat.lock:
+            it.update(status="failed", error=f"{type(e).__name__}: {e}"[:300], attempts=it.get("attempts", 0) + 1)
+        print(f"  ✗ {it['id']:<40} {e}")
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_intake(cat: Catalog, args) -> None:
+    files = sorted(p for p in INBOX.iterdir() if p.is_file() and not p.name.startswith("."))
+    if not files:
+        print("inbox/ пуст")
+        return
+    done = INBOX / "_done"
+    done.mkdir(exist_ok=True)
+    for f in files:
+        stats: dict[str, int] = {}
+        for u in extract_urls(f.read_text(errors="ignore")):
+            r = add_url(cat, u, source=f.name)
+            stats[r] = stats.get(r, 0) + 1
+        f.rename(done / f"{TODAY}--{f.name}")
+        print(f"{f.name}: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
+    cat.save()
+
+
+def cmd_capture(cat: Catalog, args) -> None:
+    want = {"new"} | ({"failed"} if args.retry else set())
+    todo = [i for i in cat.items.values() if i["status"] in want and (not args.type or i["type"] == args.type)]
+    todo = todo[: args.limit] if args.limit else todo
+    if not todo:
+        print("нечего скачивать")
+        return
+    yt = [i for i in todo if i["type"] == "youtube"]
+    rest = [i for i in todo if i["type"] != "youtube"]
+    print(f"capture: {len(todo)} (youtube {len(yt)}, other {len(rest)})")
+    stop = threading.Event()
+
+    def yt_serial() -> None:  # YouTube rate-limits parallel caption fetches (HTTP 429)
+        for i in yt:
+            if stop.is_set():
+                return
+            capture_one(cat, i)
+            time.sleep(2)
+
+    def autosave() -> None:
+        while not stop.wait(30):
+            cat.save()
+
+    threading.Thread(target=autosave, daemon=True).start()
+    try:
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            fut = pool.submit(yt_serial)
+            list(pool.map(lambda i: capture_one(cat, i), rest))
+            fut.result()
+    finally:
+        stop.set()
+        cat.save()
+    new_children = len([i for i in cat.items.values() if i["status"] == "new" and i.get("parent")])
+    if new_children:
+        print(f"из твитов добавлено ссылок: {new_children} → запусти capture ещё раз")
+
+
+def _plain(text: str) -> str:
+    """Strip markup noise (README banners, badges, link soup) so the triage excerpt is actual prose."""
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    return re.sub(r"\n\s*\n+", "\n\n", text).strip()
+
+
+def raw_meta(it: dict) -> dict:
+    """Frontmatter of a raw file (each line is `key: <json>`)."""
+    head = (ROOT / it["raw"]).read_text().split("\n---\n", 1)[0]
+    out = {}
+    for line in head.splitlines()[1:]:
+        k, _, v = line.partition(": ")
+        try:
+            out[k] = json.loads(v)
+        except json.JSONDecodeError:
+            pass
+    return out
+
+
+def _excerpt(it: dict) -> str:
+    text = _plain((ROOT / it["raw"]).read_text().split("\n---\n", 1)[-1])
+    if it["type"] == "youtube" and "## Transcript" in text:  # description is often promo; show both briefly
+        desc, tr = text.split("## Transcript", 1)
+        return desc.strip()[:800] + "\n…\nTranscript: " + tr.strip()[:EXCERPT - 800]
+    return text.strip()[:EXCERPT]
+
+
+TRIAGE_SCHEMA = {
+    "type": "object",
+    "properties": {"items": {"type": "array", "items": {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"},
+            "verdict": {"type": "string", "enum": ["read", "summary", "drop"]},
+            "score": {"type": "integer", "minimum": 0, "maximum": 10},
+            "shelf": {"type": "string", "enum": ["news", "normal", "evergreen"]},
+            "topics": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+            "reason": {"type": "string"},
+            "kind": {"type": "string", "enum": ["self", "wrapper", "hub"]},
+            "follow": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+        },
+        "required": ["id", "verdict", "score", "shelf", "topics", "reason", "kind", "follow"],
+    }}},
+    "required": ["items"],
+}
+SHELF_DAYS = {"news": 60, "normal": 180, "evergreen": None}
+
+
+def review_after(it: dict, shelf: str) -> str | None:
+    days = 90 if it["type"] == "github" else 45 if it["type"] == "x" and shelf == "news" else SHELF_DAYS[shelf]
+    return (dt.date.today() + dt.timedelta(days=days)).isoformat() if days else None
+
+
+def known_topics(cat: Catalog) -> list[str]:
+    t = {p.stem for p in (WIKI / "topics").glob("*.md")}
+    for i in cat.items.values():
+        t.update(i.get("topics") or [])
+    return sorted(t)
+
+
+def refresh_card_meta(it: dict) -> None:
+    """Rewrite a card's frontmatter after its verdict/score/topics changed; the body is kept as is."""
+    page = ROOT / it["page"] if it.get("page") else None
+    if page and page.exists():
+        body = page.read_text().split("\n---\n", 1)[1]
+        page.write_text(source_card(it, "").split("\n---\n", 1)[0] + "\n---\n" + body)
+
+
+def archive_card(it: dict) -> None:
+    """A kept item became drop: take its card out of the live wiki."""
+    if it.get("page"):
+        page = ROOT / it["page"]
+        if page.exists():
+            page.rename(WIKI / "_archive" / page.name)
+        it.update(status="triaged", page=None)
+
+
+GH_STALE_DAYS = 183  # a repo without pushes for ~6 months is not worth a card
+
+
+def stale_repo(it: dict) -> str | None:
+    """Deterministic drop rule for GitHub: archived or no pushes for GH_STALE_DAYS. Returns the reason."""
+    m = it.get("meta") or {}
+    if it["type"] != "github" or not m.get("pushed"):
+        return None
+    if m.get("archived"):
+        return "репозиторий в архиве"
+    days = (dt.date.today() - dt.date.fromisoformat(m["pushed"])).days
+    return f"нет коммитов {days // 30} мес. (последний {m['pushed']})" if days > GH_STALE_DAYS else None
+
+
+def cmd_triage(cat: Catalog, args) -> None:
+    if args.again:  # re-score after profile/rubric changes; manual verdicts are left alone
+        ids = set(args.ids)
+        todo = [i for i in cat.items.values() if i["status"] in ("triaged", "ingested") and not i.get("override")
+                and (not ids or i["id"] in ids)]
+    else:
+        todo = cat.where(status="captured")
+    todo = todo[: args.limit or None]
+    for it in [i for i in todo if stale_repo(i)]:  # rule, not a model call
+        it.update(status="triaged" if it["status"] == "captured" else it["status"], verdict="drop", score=1,
+                  shelf="normal", topics=it.get("topics") or [], reason=stale_repo(it), kind="self", triaged=TODAY)
+        archive_card(it)
+        refresh_card_meta(it)
+        print(f"  🗑 {it['id']:<40} {it['reason']}")
+        todo.remove(it)
+    cat.save()
+    if args.again:  # carded items were judged on the full text by summarize; re-score those with `summarize --force`
+        todo = [i for i in todo if i["status"] != "ingested"]
+    if not todo:
+        print("нечего сортировать")
+        return
+    rubric = (TOOL / "prompts" / "triage.md").read_text()
+    profile = (ROOT / "profile.md").read_text()
+    print(f"triage: {len(todo)} шт., батчи по {args.batch}, модель {args.model}")
+    for n in range(0, len(todo), args.batch):
+        batch = todo[n : n + args.batch]
+        pack = [{
+            "id": i["id"], "type": i["type"], "url": i["url"], "title": i.get("title"),
+            "meta": {k: v for k, v in (i.get("meta") or {}).items() if k not in ("chapters", "links", "final_url")},
+            "chars": i.get("chars"), "excerpt": _excerpt(i),
+        } | ({"links": raw_meta(i).get("outlinks", [])[:40]} if i["type"] == "article" else {}) for i in batch]
+        prompt = (f"{rubric}\n\n# Профиль читателя\n\n{profile}\n\n# Сегодня\n\n{TODAY}\n\n"
+                  f"# Уже существующие темы (переиспользуй, если подходят)\n\n{', '.join(known_topics(cat)) or '—'}\n\n"
+                  f"# Элементы ({len(pack)})\n\n```json\n{json.dumps(pack, ensure_ascii=False, indent=1)}\n```")
+        res = claude_p(prompt, args.model, "Ты сортируешь отложенные ссылки читателя по рубрике.", schema=TRIAGE_SCHEMA)
+        verdicts = (res.get("structured_output") or json.loads(res["result"]))["items"]
+        got = 0
+        for v in verdicts:
+            it = cat.items.get(v["id"])
+            if not it or it not in batch:
+                continue
+            if args.again and it.get("verdict") != v["verdict"]:
+                print(f"  {it['id']}: {it.get('verdict')} {it.get('score')} → {v['verdict']} {v['score']}")
+            it.update(verdict=v["verdict"], score=v["score"], shelf=v["shelf"],
+                      topics=[slug(t, 40) for t in v["topics"]], reason=v["reason"], triaged=TODAY,
+                      review_after=review_after(it, v["shelf"]))
+            if it["status"] == "captured":
+                it["status"] = "triaged"
+            allowed = {u for _, u in raw_meta(it).get("outlinks", [])} if it["type"] == "article" else set()
+            follow = [u for u in v["follow"] if u in allowed][: 3 if v["kind"] == "wrapper" else 5]
+            it["kind"] = v["kind"]
+            if follow and v["verdict"] != "drop":  # wrapper: read primary sources with it; hub: they become items
+                for u in follow:
+                    add_url(cat, u, source=f"{v['kind']} {it['id']}", parent=it["id"],
+                            role="context" if v["kind"] == "wrapper" else None)
+                it["follow"] = follow
+            if v["verdict"] == "drop":
+                archive_card(it)
+            refresh_card_meta(it)
+            got += 1
+        cat.save()
+        print(f"  батч {n // args.batch + 1}: {got}/{len(batch)} ✓  (${res.get('total_cost_usd', 0):.3f})")
+
+
+def cmd_set(cat: Catalog, args) -> None:
+    """Apply manual verdicts: lines '<id> <read|summary|drop>' from stdin or args."""
+    tokens = args.pairs or sys.stdin.read().split()
+    pairs = list(zip(tokens[::2], tokens[1::2]))
+    n = 0
+    for iid, verdict in pairs:
+        it = cat.items.get(iid.strip())
+        if it and verdict.strip() in ("read", "summary", "drop"):
+            it.update(verdict=verdict.strip(), override=True)
+            if it["verdict"] == "drop":
+                archive_card(it)
+            refresh_card_meta(it)
+            n += 1
+        else:
+            print(f"  ? {iid} {verdict}")
+    cat.save()
+    print(f"обновлено: {n}")
+    cmd_queue(cat, args)
+
+
+CONTEXT_CHARS = 40_000  # per primary source appended to a wrapper's summary prompt
+
+
+def context_of(cat: Catalog, it: dict) -> list[dict]:
+    """Primary sources captured for a wrapper page."""
+    return [c for c in cat.items.values() if c.get("parent") == it["id"] and c.get("role") == "context" and c["status"] == "context"]
+
+
+def body_of(it: dict) -> str:
+    return (ROOT / it["raw"]).read_text().split("\n---\n", 1)[-1].strip()
+
+
+def source_card(it: dict, body: str, sources: list[dict] | None = None) -> str:
+    m = it.get("meta") or {}
+    fm = {
+        "id": it["id"], "url": it["url"], "type": it["type"], "title": it.get("title"),
+        "author": m.get("author") or m.get("channel") or (m.get("repo") or "").split("/")[0] or None,
+        "published": m.get("published") or m.get("pushed"), "verdict": it.get("verdict"), "score": it.get("score"),
+        "topics": it.get("topics") or [], "review_after": it.get("review_after"),
+    }
+    head = "\n".join(f"{k}: {json.dumps(v, ensure_ascii=False)}" for k, v in fm.items())
+    body = re.sub(r"^\s*#\s.*\n", "", body.strip() + "\n").strip()  # the title is ours, drop a model-written H1
+    links = ", ".join(f"[[topics/{t}]]" for t in it.get("topics") or []) or "—"
+    if sources:
+        body += "\n\n## Первоисточники\n\n" + "\n".join(f"- [{(c.get('title') or c['url'])[:100]}]({c['url']})" for c in sources)
+    return f"---\n{head}\n---\n\n# {it.get('title') or it['url']}\n\n{body}\n\n## Связи\n\n- {links}\n"
+
+
+def cmd_pipeline(cat: Catalog, args) -> None:
+    """intake, then capture + triage until stable: tweets, wrappers and hubs add new items as they are read."""
+    cmd_intake(cat, args)
+    for _ in range(4):
+        if not any(i["status"] in ("new", "captured") for i in cat.items.values()):
+            break
+        cmd_capture(cat, args)
+        cmd_triage(cat, args)
+
+
+SUMMARY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "card": {"type": "string"},
+        "verdict": {"type": "string", "enum": ["read", "summary", "drop"]},
+        "score": {"type": "integer", "minimum": 0, "maximum": 10},
+        "reason": {"type": "string"},
+    },
+    "required": ["card", "verdict", "score", "reason"],
+}
+
+
+def cmd_summarize(cat: Catalog, args) -> None:
+    """Write wiki/sources/<id>.md (the конспект) for kept items: claude -p with prompts/summarize.md."""
+    ids = set(args.ids)
+    states = ("triaged", "ingested") if args.force else ("triaged",)
+    todo = [i for i in cat.items.values() if i["status"] in states and i.get("verdict") in ("read", "summary")
+            and (not ids or i["id"] in ids)]
+    if not todo:
+        print("нечего конспектировать")
+        return
+    rubric = (TOOL / "prompts" / "summarize.md").read_text()
+    profile = (ROOT / "profile.md").read_text()
+    print(f"summarize: {len(todo)} шт., модель {args.model}")
+
+    def one(it: dict) -> None:
+        vid = it["id"][3:] if it["type"] == "youtube" else None
+        prompt = (f"{rubric}\n\n# Профиль читателя\n\n{profile}\n\n# Источник\n\n"
+                  f"Вердикт триажа: {it['verdict']} ({it.get('score')}/10) — {it.get('reason')}\n"
+                  + (f"YouTube id для ссылок-таймкодов: {vid}\n" if vid else "")
+                  + f"\n{(ROOT / it['raw']).read_text()}")
+        sources = context_of(cat, it)
+        if sources:
+            prompt += ("\n\n# Первоисточники по ссылкам из страницы\n\nСтраница выше — анонс или краткое описание. "
+                       "Суть бери из первоисточников ниже, анонс используй как рамку.\n")
+            for c in sources:
+                prompt += f"\n## {c.get('title')} ({c['url']})\n\n{body_of(c)[:CONTEXT_CHARS]}\n"
+        try:
+            out = claude_p(prompt, args.model, "Ты пишешь конспекты источников для личной базы знаний.", schema=SUMMARY_SCHEMA)
+            res = out["structured_output"]
+            change = ""
+            with cat.lock:  # the final verdict comes from the model that read everything; a manual verdict still wins
+                if not it.get("override"):
+                    if (res["verdict"], res["score"]) != (it["verdict"], it.get("score")):
+                        change = f"  {it['verdict']} {it.get('score')} → {res['verdict']} {res['score']}"
+                    it.update(verdict=res["verdict"], score=res["score"], reason=res["reason"],
+                              triage=it.get("triage") or [it["verdict"], it.get("score")])
+                if it["verdict"] == "drop":
+                    archive_card(it)
+                    print(f"  🗑 {it['id']:<40}{change}")
+                    return
+            page = WIKI / "sources" / f"{it['id']}.md"
+            page.write_text(source_card(it, res["card"], sources))
+            with cat.lock:
+                it.update(status="ingested", ingested=TODAY, page=str(page.relative_to(ROOT)))
+            print(f"  ✓ {it['id']:<40} ${out.get('total_cost_usd', 0):.3f}{change}")
+        except Exception as e:  # noqa: BLE001 - leave it triaged, next run retries
+            print(f"  ✗ {it['id']:<40} {e}")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(one, todo))
+    cat.save()
+    cmd_queue(cat, args)
+
+
+def cmd_pending(cat: Catalog, args) -> None:
+    """Source cards not yet woven into topic pages (for the agent), best first."""
+    todo = sorted((i for i in cat.where(status="ingested") if not i.get("woven")), key=lambda i: (-i.get("score", 0), i["id"]))
+    for i in todo[: args.n]:
+        print(f"{i['id']}\t{i['verdict']}\t{i.get('score')}\t{','.join(i.get('topics') or [])}\t{i['page']}\t{i['raw']}")
+    print(f"# всего не вплетено в темы: {len(todo)}", file=sys.stderr)
+
+
+def cmd_done(cat: Catalog, args) -> None:
+    """The agent has woven these cards into topic pages."""
+    for iid in args.ids:
+        cat.items[iid]["woven"] = TODAY
+    cat.save()
+
+
+# ---------------------------------------------------------------- lint helpers
+
+
+def cmd_due(cat: Catalog, args) -> None:
+    """Kept items whose review_after has passed: input for the weekly lint."""
+    due = sorted((i for i in cat.items.values() if i["status"] in ("triaged", "ingested") and i.get("verdict") != "drop"
+                  and i.get("review_after") and i["review_after"] <= TODAY), key=lambda i: i["review_after"])
+    for i in due:
+        print(f"{i['id']}\t{i['review_after']}\t{i['status']}\t{i['type']}\t{(i.get('title') or '')[:80]}")
+    print(f"# просрочено: {len(due)}", file=sys.stderr)
+
+
+def cmd_refresh(cat: Catalog, args) -> None:
+    """Re-capture items (fresh GitHub activity, edited articles) without losing their triage/ingest state."""
+    for iid in args.ids:
+        it = cat.items[iid]
+        prev = it["status"]
+        capture_one(cat, it)
+        if it["status"] == "captured":
+            it["status"] = prev
+    cat.save()
+
+
+def cmd_keep(cat: Catalog, args) -> None:
+    """Lint decided the item is still relevant: push review_after forward by its shelf life."""
+    for iid in args.ids:
+        it = cat.items[iid]
+        it.update(review_after=review_after(it, it.get("shelf", "normal")), reviewed=TODAY)
+    cat.save()
+
+
+def cmd_archive(cat: Catalog, args) -> None:
+    """Lint decided the item is stale: move its source page out of the live wiki."""
+    for iid in args.ids:
+        it = cat.items[iid]
+        page = WIKI / "sources" / f"{iid}.md"
+        if page.exists():
+            page.rename(WIKI / "_archive" / page.name)
+        it.update(status="archived", archived=TODAY, page=f"wiki/_archive/{iid}.md" if it.get("page") else None)
+    cat.save()
+    cmd_queue(cat, args)
+
+
+def md_text(s: str) -> str:
+    return s.replace("[", "\\[").replace("]", "\\]").replace("|", "\\|")
+
+
+def est_minutes(it: dict) -> int:
+    if it["type"] == "youtube":
+        return (it.get("meta") or {}).get("duration_min") or 0
+    return max(1, round((it.get("chars") or 0) / 1200))  # ~200 words/min
+
+
+def cmd_queue(cat: Catalog, args) -> None:
+    """Regenerate wiki/queue.md: what is worth reading/watching in full."""
+    items = sorted((i for i in cat.items.values() if i.get("verdict") == "read" and i["status"] in ("triaged", "ingested")),
+                   key=lambda i: (-i.get("score", 0), est_minutes(i)))
+    lines = ["# Очередь: читать / смотреть целиком", "",
+             f"_Сгенерировано `compost queue`, {TODAY}. {len(items)} шт., "
+             f"~{sum(est_minutes(i) for i in items) // 60} ч._", ""]
+    for i in items:
+        page = f"[[sources/{i['id']}|конспект]] · " if i["status"] == "ingested" else ""
+        lines.append(f"- [ ] **{i.get('score')}** · {i['type']} · {est_minutes(i)} мин · {page}[{md_text((i.get('title') or i['url'])[:90])}]({i['url']})")
+    (WIKI / "queue.md").write_text("\n".join(lines) + "\n")
+    print(f"wiki/queue.md: {len(items)}")
+
+
+def cmd_status(cat: Catalog, args) -> None:
+    def count(key) -> str:
+        c: dict[str, int] = {}
+        for i in cat.items.values():
+            k = key(i)
+            if k:
+                c[k] = c.get(k, 0) + 1
+        return ", ".join(f"{k} {v}" for k, v in sorted(c.items(), key=lambda x: -x[1]))
+
+    print(f"всего: {len(cat.items)}")
+    print(f"статус:   {count(lambda i: i['status'])}")
+    print(f"тип:      {count(lambda i: i['type'])}")
+    print(f"вердикт:  {count(lambda i: i.get('verdict'))}")
+    print(f"пропуски: {count(lambda i: (i.get('reason') or '').split(':')[0] if i['status'] == 'skipped' else None)}")
+    print(f"ошибки:   {count(lambda i: (i.get('error') or '')[:50] if i['status'] == 'failed' else None)}")
+
+
+def cmd_report(cat: Catalog, args) -> None:
+    tpl = (TOOL / "bin" / "report.html").read_text()
+    rows = [{k: i.get(k) for k in ("id", "url", "type", "status", "verdict", "score", "shelf", "topics", "reason", "title", "error", "parent")}
+            | {"date": (i.get("meta") or {}).get("published") or (i.get("meta") or {}).get("pushed"), "min": est_minutes(i)}
+            for i in cat.items.values()]
+    out = REPORTS / f"triage-{TODAY}.html"
+    REPORTS.mkdir(exist_ok=True)
+    out.write_text(tpl.replace("/*DATA*/[]", json.dumps(rows, ensure_ascii=False).replace("</", "<\\/")))
+    print(out)
+    if not args.no_open:
+        subprocess.run(["open", str(out)])
+
+
+def cmd_import_safari(cat: Catalog, args) -> None:
+    """Dump iCloud tabs (all devices) from Safari's CloudTabs.db into inbox/."""
+    src = Path.home() / "Library/Containers/com.apple.Safari/Data/Library/Safari/CloudTabs.db"
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            for suffix in ("", "-wal", "-shm"):
+                if Path(f"{src}{suffix}").exists():
+                    shutil.copy(f"{src}{suffix}", f"{d}/ct.db{suffix}")
+        except PermissionError:
+            sys.exit("Нет доступа к CloudTabs.db: дай терминалу Full Disk Access "
+                     "(System Settings → Privacy & Security → Full Disk Access) и перезапусти его.")
+        db = sqlite3.connect(f"{d}/ct.db")
+        rows = db.execute("select d.device_name, t.title, t.url from cloud_tabs t "
+                          "join cloud_tab_devices d on d.device_uuid = t.device_uuid order by d.device_name, t.position").fetchall()
+    devices: dict[str, int] = {}
+    for dev, _, _ in rows:
+        devices[dev] = devices.get(dev, 0) + 1
+    print("устройства: " + ", ".join(f"{k} — {v}" for k, v in devices.items()))
+    if args.device:
+        rows = [r for r in rows if args.device.lower() in (r[0] or "").lower()]
+    out = INBOX / f"safari-tabs-{TODAY}.tsv"
+    out.write_text("".join(f"{dev}\t{(title or '').replace(chr(9), ' ')}\t{url}\n" for dev, title, url in rows))
+    print(f"{out.relative_to(ROOT)}: {len(rows)} вкладок")
+
+
+READ_ONLY = {"status", "pending", "due", "report"}
+
+
+def cmd_init(args) -> None:
+    """Create a base: folders, profile skeleton, agent instructions. Existing files are left alone."""
+    base = Path(args.dir).expanduser().resolve() if args.dir else ROOT
+    for d in ("inbox", "raw", "wiki/sources", "wiki/topics", "wiki/_archive", "reports"):
+        (base / d).mkdir(parents=True, exist_ok=True)
+    tpl = TOOL / "templates"
+    for src, dst in (("AGENTS.md", "AGENTS.md"), ("profile.md", "profile.md"), ("skip-hosts.txt", "skip-hosts.txt"),
+                     ("gitignore", ".gitignore"), ("index.md", "wiki/index.md")):
+        if not (base / dst).exists():
+            shutil.copy(tpl / src, base / dst)
+            print(f"  + {dst}")
+    for f, text in (("CLAUDE.md", "@AGENTS.md\n"), ("wiki/log.md", "# Лог\n\n")):
+        if not (base / f).exists():
+            (base / f).write_text(text)
+            print(f"  + {f}")
+    env = "" if base == Path.home() / "compost" else f"COMPOST_HOME={base} "
+    print(f"\nБаза: {base}\nДальше:\n  {env}compost profile     # интервью → profile.md\n"
+          f"  {env}compost-bot           # Telegram-бот (токен в ~/.config/compost/bot.env)")
+
+
+def cmd_profile(args) -> None:
+    """Interactive profile interview with Claude in the base; it writes profile.md."""
+    os.chdir(ROOT)
+    prompt = (TOOL / "prompts" / "profile-interview.md").read_text()
+    os.execvp("claude", ["claude", prompt])
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="compost", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("init", help="create a base (default $COMPOST_HOME or ~/compost)")
+    p.add_argument("dir", nargs="?")
+    sub.add_parser("profile", help="interview with Claude → profile.md")
+    sub.add_parser("intake", help="inbox/* → catalog (extract, normalise, dedupe URLs)")
+    p = sub.add_parser("pipeline", help="intake, then capture + triage until nothing new")
+    p.set_defaults(retry=False, type=None, limit=None, workers=8, batch=25, model="haiku", again=False, ids=[])
+    p = sub.add_parser("capture", help="download content of new items into raw/")
+    p.add_argument("--retry", action="store_true", help="also retry failed items")
+    p.add_argument("--type", choices=["article", "github", "youtube", "x"])
+    p.add_argument("--limit", type=int)
+    p.add_argument("--workers", type=int, default=8)
+    p = sub.add_parser("triage", help="LLM verdicts for captured items (claude -p)")
+    p.add_argument("--batch", type=int, default=25)
+    p.add_argument("--limit", type=int)
+    p.add_argument("--model", default="haiku")
+    p.add_argument("--again", action="store_true", help="re-score already triaged items (not manual verdicts)")
+    p.add_argument("ids", nargs="*", help="with --again: only these")
+    p = sub.add_parser("set", help="manual verdicts: compost set <id> <verdict>, or lines on stdin")
+    p.add_argument("pairs", nargs="*")
+    p = sub.add_parser("summarize", help="write source cards (конспекты) for kept items: claude -p")
+    p.add_argument("ids", nargs="*", help="only these (default: all triaged read/summary)")
+    p.add_argument("--model", default="sonnet")
+    p.add_argument("--force", action="store_true", help="rewrite existing cards too (prompt changes)")
+    p = sub.add_parser("pending", help="source cards not yet woven into topics (for the agent)")
+    p.add_argument("-n", type=int, default=20)
+    p = sub.add_parser("done", help="mark cards as woven into topic pages")
+    p.add_argument("ids", nargs="+")
+    sub.add_parser("due", help="kept items past review_after (weekly lint)")
+    for name, h in (("refresh", "re-capture, keep state"), ("keep", "still relevant: extend review_after"),
+                    ("archive", "stale: move source page to wiki/_archive")):
+        sub.add_parser(name, help=h).add_argument("ids", nargs="+")
+    sub.add_parser("queue", help="regenerate wiki/queue.md")
+    sub.add_parser("status", help="counts by status/type/verdict")
+    p = sub.add_parser("report", help="HTML triage report for review")
+    p.add_argument("--no-open", action="store_true")
+    p = sub.add_parser("import-safari", help="iCloud tabs from Safari → inbox/")
+    p.add_argument("--device", help="only devices whose name contains this")
+    args = ap.parse_args()
+    if args.cmd in ("init", "profile"):
+        return {"init": cmd_init, "profile": cmd_profile}[args.cmd](args)
+    if not (ROOT / "profile.md").exists():
+        sys.exit(f"Нет базы в {ROOT}: создай её `compost init` или укажи COMPOST_HOME")
+    if args.cmd not in READ_ONLY:  # one writer at a time: bot, scheduled jobs and agents share catalog.jsonl
+        lock = open(ROOT / ".catalog.lock", "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    cat = Catalog()
+    {"intake": cmd_intake, "pipeline": cmd_pipeline, "capture": cmd_capture, "triage": cmd_triage, "set": cmd_set, "summarize": cmd_summarize, "pending": cmd_pending,
+     "done": cmd_done, "due": cmd_due, "refresh": cmd_refresh, "keep": cmd_keep, "archive": cmd_archive, "queue": cmd_queue, "status": cmd_status, "report": cmd_report,
+     "import-safari": cmd_import_safari}[args.cmd](cat, args)
+
+
+if __name__ == "__main__":
+    main()

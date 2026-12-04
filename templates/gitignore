@@ -1,0 +1,8 @@
+inbox/*
+!inbox/.gitkeep
+reports/
+catalog.tmp
+.obsidian/workspace*.json
+.DS_Store
+.catalog.lock
+.bot-state.json

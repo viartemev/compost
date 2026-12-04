@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Компост — триаж</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#262b36; --fg:#e6e8ee; --dim:#8b93a7;
+          --read:#4ade80; --summary:#60a5fa; --drop:#f87171; --none:#a1a1aa; --skip:#71717a; --fail:#fbbf24; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.45 -apple-system, BlinkMacSystemFont, "Inter", sans-serif; }
+  header { padding:20px 28px 8px; }
+  h1 { margin:0 0 4px; font-size:20px; font-weight:600; }
+  .dim { color:var(--dim); }
+  .top { display:grid; grid-template-columns: 1fr 420px; gap:20px; padding:0 28px; align-items:start; }
+  .kpis { display:flex; gap:10px; flex-wrap:wrap; margin:10px 0; }
+  .kpi { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:10px 14px; min-width:110px; }
+  .kpi b { display:block; font-size:22px; font-weight:600; }
+  .chart { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:10px; height:220px; }
+  .bar { position:sticky; top:0; z-index:2; background:var(--bg); padding:12px 28px; display:flex; gap:8px; flex-wrap:wrap; align-items:center; border-bottom:1px solid var(--line); }
+  .chip { background:var(--panel); border:1px solid var(--line); color:var(--fg); border-radius:999px; padding:4px 11px; cursor:pointer; font-size:13px; }
+  .chip.on { border-color:var(--fg); }
+  input[type=search] { background:var(--panel); border:1px solid var(--line); color:var(--fg); border-radius:8px; padding:6px 10px; width:240px; }
+  .spacer { flex:1; }
+  #copy { background:#2563eb; border:0; color:#fff; border-radius:8px; padding:7px 14px; cursor:pointer; font-weight:600; }
+  #copy:disabled { background:#334155; color:var(--dim); cursor:default; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:7px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--dim); font-weight:500; font-size:12px; cursor:pointer; user-select:none; }
+  td.t a { color:var(--fg); text-decoration:none; } td.t a:hover { text-decoration:underline; }
+  td.t .u { color:var(--dim); font-size:12px; word-break:break-all; }
+  .v { border:0; border-radius:6px; padding:3px 8px; font-weight:600; font-size:12px; cursor:pointer; min-width:70px; color:#0f1115; }
+  .v.read { background:var(--read); } .v.summary { background:var(--summary); } .v.drop { background:var(--drop); }
+  .v.none { background:var(--none); } .v.skipped { background:var(--skip); color:var(--fg); } .v.failed { background:var(--fail); }
+  tr.changed td:first-child { box-shadow: inset 3px 0 0 #fbbf24; }
+  .tag { display:inline-block; background:#1f2430; border-radius:4px; padding:0 6px; margin:1px 2px 1px 0; font-size:12px; color:var(--dim); }
+  .num { text-align:right; font-variant-numeric:tabular-nums; }
+  main { padding:0 28px 60px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Компост — триаж</h1>
+  <div class="dim">Клик по вердикту меняет его: read → summary → drop. Правки сохраняются в браузере; кнопка справа копирует команду для <code>compost set</code>.</div>
+</header>
+<div class="top">
+  <div class="kpis" id="kpis"></div>
+  <div class="chart"><canvas id="chart"></canvas></div>
+</div>
+<div class="bar">
+  <span id="vchips"></span><span class="dim">·</span><span id="tchips"></span>
+  <input type="search" id="q" placeholder="поиск по названию, причине, теме">
+  <span class="spacer"></span>
+  <button id="copy" disabled>Скопировать правки</button>
+</div>
+<main><table><thead><tr>
+  <th data-k="verdict">Вердикт</th><th data-k="score" class="num">Оценка</th><th data-k="type">Тип</th>
+  <th data-k="title">Название</th><th data-k="date">Дата</th><th data-k="min" class="num">Мин</th>
+  <th data-k="reason">Причина</th><th data-k="topics">Темы</th>
+</tr></thead><tbody id="rows"></tbody></table></main>
+<script>
+const DATA = /*DATA*/[];
+const KEY = "compost-edits-" + location.pathname;
+const edits = JSON.parse(localStorage.getItem(KEY) || "{}");
+const CYCLE = ["read", "summary", "drop"];
+const LABEL = { read:"читать", summary:"конспект", drop:"в мусор", none:"не разобрано", skipped:"пропущено", failed:"ошибка" };
+const TYPES = { article:"статья", github:"github", youtube:"youtube", x:"x", skip:"—" };
+let fv = "all", ft = "all", sortK = "score", sortDir = -1;
+
+const bucket = r => r.status === "skipped" ? "skipped" : r.status === "failed" ? "failed" : (edits[r.id] || r.verdict || "none");
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
+
+function kpis() {
+  const c = {}; DATA.forEach(r => c[bucket(r)] = (c[bucket(r)] || 0) + 1);
+  const readMin = DATA.filter(r => bucket(r) === "read").reduce((s, r) => s + (r.min || 0), 0);
+  document.getElementById("kpis").innerHTML =
+    `<div class="kpi"><b>${DATA.length}</b><span class="dim">всего</span></div>` +
+    ["read","summary","drop","none","skipped","failed"].filter(k => c[k]).map(k =>
+      `<div class="kpi"><b style="color:var(--${k === "none" ? "none" : k === "skipped" ? "dim" : k === "failed" ? "fail" : k})">${c[k]}</b><span class="dim">${LABEL[k]}</span></div>`).join("") +
+    `<div class="kpi"><b>${Math.round(readMin / 60)} ч</b><span class="dim">в очереди «читать»</span></div>`;
+}
+
+let chart;
+function drawChart() {
+  const types = [...new Set(DATA.map(r => r.type))];
+  const ks = ["read","summary","drop","none","skipped","failed"];
+  const css = getComputedStyle(document.documentElement);
+  const color = { read:"--read", summary:"--summary", drop:"--drop", none:"--none", skipped:"--skip", failed:"--fail" };
+  const datasets = ks.map(k => ({ label: LABEL[k], backgroundColor: css.getPropertyValue(color[k]).trim(),
+    data: types.map(t => DATA.filter(r => r.type === t && bucket(r) === k).length) })).filter(d => d.data.some(Boolean));
+  if (chart) chart.destroy();
+  chart = new Chart(document.getElementById("chart"), { type:"bar",
+    data:{ labels: types.map(t => TYPES[t] || t), datasets },
+    options:{ indexAxis:"y", maintainAspectRatio:false, responsive:true,
+      plugins:{ legend:{ labels:{ color:"#e6e8ee", boxWidth:10 } } },
+      scales:{ x:{ stacked:true, ticks:{ color:"#8b93a7" }, grid:{ color:"#262b36" } },
+               y:{ stacked:true, ticks:{ color:"#e6e8ee" }, grid:{ display:false } } } } });
+}
+
+function chips() {
+  const vs = ["all","read","summary","drop","none","skipped","failed"];
+  document.getElementById("vchips").innerHTML = vs.map(v =>
+    `<span class="chip ${fv === v ? "on" : ""}" data-v="${v}">${v === "all" ? "все" : LABEL[v]}</span>`).join(" ");
+  const ts = ["all", ...new Set(DATA.map(r => r.type))];
+  document.getElementById("tchips").innerHTML = ts.map(t =>
+    `<span class="chip ${ft === t ? "on" : ""}" data-t="${t}">${t === "all" ? "все типы" : TYPES[t] || t}</span>`).join(" ");
+}
+
+function render() {
+  const q = document.getElementById("q").value.toLowerCase();
+  const rows = DATA.filter(r => (fv === "all" || bucket(r) === fv) && (ft === "all" || r.type === ft) &&
+    (!q || [r.title, r.url, r.reason, r.error, (r.topics || []).join(" ")].join(" ").toLowerCase().includes(q)));
+  rows.sort((a, b) => {
+    const x = sortK === "verdict" ? bucket(a) : a[sortK], y = sortK === "verdict" ? bucket(b) : b[sortK];
+    return (x ?? -1) > (y ?? -1) ? sortDir : (x ?? -1) < (y ?? -1) ? -sortDir : 0;
+  });
+  document.getElementById("rows").innerHTML = rows.map(r => {
+    const b = bucket(r);
+    const parent = r.parent ? ` <span class="tag">из ${esc(r.parent)}</span>` : "";
+    return `<tr class="${edits[r.id] ? "changed" : ""}">
+      <td><button class="v ${b}" data-id="${esc(r.id)}" ${["skipped","failed"].includes(b) ? "disabled" : ""}>${LABEL[b]}</button></td>
+      <td class="num">${r.score ?? ""}</td><td>${TYPES[r.type] || r.type}</td>
+      <td class="t"><a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title || r.url)}</a>${parent}<div class="u">${esc(r.id)}</div></td>
+      <td>${esc(r.date || "")}</td><td class="num">${r.min || ""}</td>
+      <td>${esc(r.reason || r.error || "")}</td>
+      <td>${(r.topics || []).map(t => `<span class="tag">${esc(t)}</span>`).join("")}</td></tr>`;
+  }).join("");
+  const n = Object.keys(edits).length;
+  const btn = document.getElementById("copy");
+  btn.disabled = !n; btn.textContent = n ? `Скопировать правки (${n})` : "Скопировать правки";
+}
+
+document.addEventListener("click", e => {
+  const t = e.target;
+  if (t.dataset.v) { fv = t.dataset.v; chips(); render(); }
+  if (t.dataset.t) { ft = t.dataset.t; chips(); render(); }
+  if (t.classList.contains("v") && t.dataset.id) {
+    const r = DATA.find(x => x.id === t.dataset.id);
+    const next = CYCLE[(CYCLE.indexOf(bucket(r)) + 1) % CYCLE.length];
+    if (next === r.verdict) delete edits[r.id]; else edits[r.id] = next;
+    localStorage.setItem(KEY, JSON.stringify(edits)); kpis(); drawChart(); render();
+  }
+  if (t.tagName === "TH") { const k = t.dataset.k; sortDir = sortK === k ? -sortDir : -1; sortK = k; render(); }
+});
+document.getElementById("q").addEventListener("input", render);
+document.getElementById("copy").addEventListener("click", async () => {
+  const cmd = "compost set " + Object.entries(edits).map(([id, v]) => `${id} ${v}`).join(" ");
+  await navigator.clipboard.writeText(cmd);
+  document.getElementById("copy").textContent = "Скопировано ✓";
+});
+kpis(); drawChart(); chips(); render();
+</script>
+</body>
+</html>

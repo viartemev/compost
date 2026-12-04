@@ -1,0 +1,2 @@
+# Hosts never captured, one per line (e.g. your employer's internal domains).
+# "example.com" matches example.com and its subdomains; ".corp" matches any host ending in .corp.
