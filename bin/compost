@@ -965,13 +965,18 @@ def read_feedback() -> list[dict]:
 
 
 def cmd_feedback(cat: Catalog, args) -> None:
-    """Record a correction. item/check: answer ok|read|summary|drop (a verdict also applies it, like `set`);
+    """Record a correction. item/check: answer ok|read|summary|drop|0..10 (a verdict or a score is applied);
     topic: answer mine|best|not-mine|ok; why: attach a reason to the last entry for that target."""
     rows = read_feedback()
     if args.kind == "why":
         last = next((r for r in reversed(rows) if r["target"] == args.target), None)
-        if not last:
-            sys.exit(f"нет записи для {args.target}")
+        if not last:  # a reason without a button: keep it as a comment, calibration reads the words
+            it = cat.items.get(args.target)
+            last = {"ts": dt.datetime.now().isoformat(timespec="seconds"), "kind": "item" if it else "topic",
+                    "target": args.target, "answer": "comment"}
+            if it:
+                last["model"] = {k: it.get(k) for k in ("verdict", "score", "reason")}
+            rows.append(last)
         last["why"] = " ".join(args.rest)
         last.pop("applied", None)  # a new reason is worth another calibration pass
     else:
@@ -985,9 +990,21 @@ def cmd_feedback(cat: Catalog, args) -> None:
                 it.update(verdict=answer, override=True)
                 if answer == "drop":
                     archive_card(it)
+            elif answer.isdigit() and 0 <= int(answer) <= 10:  # a score keeps the verdict, unless it contradicts it
+                it.update(score=int(answer), override=True)
+                if it.get("verdict") == "drop" and int(answer) >= 5:
+                    it["verdict"] = "summary"
+            elif answer != "ok":
+                sys.exit(f"не понял ответ: {answer}")
+            if answer != "ok":
                 refresh_card_meta(it)
                 cat.save()
                 cmd_queue(cat, args)
+        # a new answer replaces an earlier, not yet calibrated one for the same question; its reason stays
+        old = [r for r in rows if not r.get("applied") and (r["kind"], r["target"]) == (args.kind, args.target)]
+        if old and old[-1].get("why"):
+            row["why"] = old[-1]["why"]
+        rows = [r for r in rows if r not in old]
         rows.append(row)
     FEEDBACK.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
     print("записал")

@@ -308,9 +308,11 @@ def send_review(chat: int) -> None:
     desc = m.get("description") or (compost._plain(compost.body_of(it))[:300] if it.get("raw") else "")
     text, _ = card(it)
     head = "🎲 <b>Контроль</b>" if kind == "check" else "⚖️ <b>На границе</b>"
-    text = f"{head}\n{text}" + (f"\n\n{e(desc[:300])}" if desc else "") + \
-        "\n\n<i>Верно? Ответь на сообщение, чтобы объяснить почему.</i>" + f"\n\n<i>{review_stats()}</i>"
-    buttons = [{"text": "✅ Верно", "callback_data": f"r:{kind}:ok:{key(it['id'])}"}] + \
+    text = (f"{head}\n{text}" + (f"\n\n{e(desc[:300])}" if desc else "")
+            + "\n\n<i>Модель права (и вердикт, и оценка)? Если нет — нажми верный вердикт. Оценку поправь ответом: "
+              "«9» или «9, потому что…». Любой ответ словами тоже учтётся.</i>"
+            + f"\n\n<i>{review_stats()}</i>")
+    buttons = [{"text": "👌 Модель права", "callback_data": f"r:{kind}:ok:{key(it['id'])}"}] + \
         [{"text": BUTTON[o], "callback_data": f"r:{kind}:{o}:{key(it['id'])}"} for o in BUTTON if o != it["verdict"]]
     send(chat, text, buttons=buttons, review=kind, target=it["id"])
 
@@ -326,7 +328,7 @@ def answer_review(cq: dict, data: str) -> None:
     else:
         _, kind, answer, short = parts
         it = by_key(compost.Catalog(), short)
-        target, label = (it or {}).get("id"), "✅ Верно" if answer == "ok" else BUTTON[answer]
+        target, label = (it or {}).get("id"), "👌 Модель права" if answer == "ok" else BUTTON[answer]
     if not target:
         send(chat, "⚠️ Не нашёл в базе", mid)
         return
@@ -547,8 +549,14 @@ def on_message(msg: dict, pending: list, chat_pool: ThreadPoolExecutor, work_poo
         return False
 
     if (ctx := reply_context(msg)) is not None:
-        if ctx.get("review") and text:  # the reason behind a review answer: the most useful calibration signal
-            work_pool.submit(job, compost_cmd, "feedback", "why", ctx["target"], text)
+        if ctx.get("review") and text:  # "9", "9 потому что ...", or just the reason: the strongest calibration signal
+            score = re.match(r"^\s*(10|[0-9])\s*(?:/\s*10)?\s*(?:$|[,.:;—–-]\s*(.*)$)", text, re.S)
+            if score and ctx["review"] != "topic":
+                work_pool.submit(job, compost_cmd, "feedback", ctx["review"], ctx["target"], score.group(1))
+                if (score.group(2) or "").strip():
+                    work_pool.submit(job, compost_cmd, "feedback", "why", ctx["target"], score.group(2).strip())
+            else:
+                work_pool.submit(job, compost_cmd, "feedback", "why", ctx["target"], text)
             tg("setMessageReaction", chat_id=chat, message_id=mid, reaction=[{"type": "emoji", "emoji": "✍"}])
             return False
         if not text:
