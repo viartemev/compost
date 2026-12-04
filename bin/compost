@@ -964,6 +964,9 @@ READ_ONLY = {"status", "pending", "due", "report"}
 # ---------------------------------------------------------------- feedback and calibration
 
 
+SCORE_BAND = {"drop": (0, 4), "summary": (5, 8), "read": (9, 10)}  # a reader's verdict pulls the score into its band
+
+
 def read_feedback() -> list[dict]:
     return [json.loads(ln) for ln in FEEDBACK.read_text().splitlines() if ln.strip()] if FEEDBACK.exists() else []
 
@@ -992,23 +995,21 @@ def cmd_feedback(cat: Catalog, args) -> None:
             row["model"] = {k: it.get(k) for k in ("verdict", "score", "reason")}
             if answer == it.get("verdict"):  # the reader picked what the model picked
                 row["answer"] = answer = "ok"
-            if answer == "ok":  # confirmed: re-triage noise must not move it any more
-                it["override"] = True
-                cat.save()
-            elif answer in ("read", "summary", "drop"):
-                it.update(verdict=answer, override=True)
-                if answer == "drop":
+            if answer in ("ok", "read", "summary", "drop"):  # the reader answers with a verdict; the score follows it
+                verdict = it["verdict"] if answer == "ok" else answer
+                lo, hi = SCORE_BAND[verdict]
+                it.update(verdict=verdict, score=min(max(it.get("score") or lo, lo), hi), override=True)
+                if verdict == "drop":
                     archive_card(it)
             elif answer.isdigit() and 0 <= int(answer) <= 10:  # a score keeps the verdict, unless it contradicts it
                 it.update(score=int(answer), override=True)
                 if it.get("verdict") == "drop" and int(answer) >= 5:
                     it["verdict"] = "summary"
-            elif answer != "ok":
+            else:
                 sys.exit(f"не понял ответ: {answer}")
-            if answer != "ok":
-                refresh_card_meta(it)
-                cat.save()
-                cmd_queue(cat, args)
+            refresh_card_meta(it)
+            cat.save()
+            cmd_queue(cat, args)
         # a new answer replaces an earlier, not yet calibrated one for the same question; its reason stays
         old = [r for r in rows if not r.get("applied") and (r["kind"], r["target"]) == (args.kind, args.target)]
         if old and old[-1].get("why"):

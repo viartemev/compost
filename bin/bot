@@ -176,8 +176,8 @@ def summary_md(it: dict) -> str:
     return body.split("## Связи")[0].strip()
 
 
-def card(it: dict) -> tuple[str, list | None]:
-    """Text + override buttons for one catalog item."""
+def title_lines(it: dict) -> tuple[str, str]:
+    """Linked title, and a line with type, length, date, stars."""
     e = html.escape
     head = f'<b><a href="{e(it["url"])}">{e((it.get("title") or it["url"])[:150])}</a></b>'
     bits = [TYPE.get(it["type"], it["type"])]
@@ -188,7 +188,13 @@ def card(it: dict) -> tuple[str, list | None]:
         bits.append(str(m.get("published") or m.get("pushed"))[:10])
     if it["type"] == "github" and m.get("stars") is not None:
         bits.append(f"★{m['stars']}")
-    sub = " · ".join(bits)
+    return head, " · ".join(bits)
+
+
+def card(it: dict) -> tuple[str, list | None]:
+    """Text + override buttons for one catalog item."""
+    e = html.escape
+    head, sub = title_lines(it)
     if it["status"] == "skipped":
         return f"{head}\n{sub}\n⏭ Пропущено: {e(it.get('reason', ''))}", None
     if it["status"] == "failed":
@@ -226,7 +232,7 @@ def link_line(i: dict) -> str:
 
 # ---------------------------------------------------------------- review: calibrate the profile on a bulk import
 
-REVIEW_BUTTON = {"drop": "🗑 Не нужно", "summary": "📝 Конспект", "read": "📖 Целиком"}
+REVIEW_BUTTON = {"drop": "🗑 Не нужно", "summary": "📝 Нужно", "read": "⭐ Топ"}
 TOPIC_BUTTON = {"mine": "👍 Моё", "best": "🎯 Только лучшее", "not-mine": "👎 Не моё", "ok": "✓ Модель права"}
 REVIEW_EVERY = 15  # decisions between calibration hints
 CHECK_SIZE = 20  # random items in a control round; go if the reader agrees with >= 90%
@@ -308,11 +314,12 @@ def send_review(chat: int) -> None:
     m = it.get("meta") or {}
     gist = it.get("gist") or re.sub(r"(?m)^#+.*$", "", m.get("description") or (
         compost._plain(compost.body_of(it))[:400] if it.get("raw") else "")).strip()
-    head, _ = card(it)  # title, type, length, date, the model's verdict and reason
+    head, sub = title_lines(it)
     title = "🎲 <b>Контроль</b>: случайная ссылка" if kind == "check" else "⚖️ <b>На границе</b>: модель сомневается"
-    text = (f"{title}\n\n{head}" + (f"\n\n<b>О чём:</b> {e(gist[:400])}" if gist else "")
-            + "\n\n<b>Что сделать с этой ссылкой?</b> Кнопка — вердикт (совпал с моделью — значит, она права). "
-              "Оценку поправь ответом «9» или «9, потому что…»."
+    text = (f"{title}\n\n{head}\n{sub}" + (f"\n\n<b>О чём:</b> {e(gist[:400])}" if gist else "")
+            + f"\n\n<b>Модель:</b> {REVIEW_BUTTON[it['verdict']]} — {e(it.get('reason') or '')}"
+            + "\n\n<b>Тебе это нужно?</b> 🗑 нет · 📝 да, хватит конспекта · ⭐ топ, хочу целиком. "
+              "Ответь на сообщение, если хочешь объяснить почему."
             + f"\n\n<i>{review_stats()}</i>")
     # explicit verdicts: if a re-triage changes the item before the reader answers, the answer still means what it says
     buttons = [{"text": REVIEW_BUTTON[o], "callback_data": f"r:{kind}:{o}:{key(it['id'])}"} for o in ("drop", "summary", "read")]
