@@ -389,24 +389,53 @@ def capture_x(it: dict, cat: Catalog) -> tuple[str, dict, str]:
         "reply_to": t.get("replying_to"),
     }
     body = [t.get("text") or ""]
-    if t.get("article"):
-        art = t["article"]
-        body.append(f"## X Article: {art.get('title', '')}\n\n{art.get('preview_text') or ''}")
+    art = t.get("article")
+    if art:  # an X Article: the tweet is only its link, the text is in the article
+        body.append(f"## X Article: {art.get('title', '')}\n\n{article_md(art) or art.get('preview_text') or ''}")
+        with cat.lock:  # the article's own URL is this item, not a page to capture separately
+            for other in cat.items.values():
+                if other["url"].rstrip("/") == f"https://x.com/i/article/{art.get('id')}" and other["status"] in ("new", "failed"):
+                    other.update(status="skipped", reason=f"статья X внутри твита {it['id']}", parent=it["id"])
     q = t.get("quote")
     if q:
         body.append(f"> Quoted @{(q.get('author') or {}).get('screen_name')}:\n> " + (q.get("text") or "").replace("\n", "\n> "))
-    links = [u for u in extract_urls("\n".join(body)) if not re.match(r"https?://(t\.co|x\.com|twitter\.com|pic\.)", u)]
+    own = re.compile(r"https?://(t\.co|x\.com|twitter\.com|pic\.)")
+    links = [u for u in extract_urls(t.get("text") or "") if not own.match(u)]  # article links are references, not items
     for f in ((t.get("raw_text") or {}).get("facets") or []):
         u = f.get("replacement") or f.get("original")
-        if f.get("type") == "url" and u and u.startswith("http") and u not in links:
+        if f.get("type") == "url" and u and u.startswith("http") and not own.match(u) and u not in links:
             links.append(u)
     if links:
         meta["links"] = links
         with cat.lock:  # expand linked articles/repos/videos into their own items
             for u in links:
                 add_url(cat, u, source=f"link in {it['id']}", parent=it["id"])
-    text = (t.get("text") or "").replace("\n", " ")
+    text = (art.get("title") if art else t.get("text") or "").replace("\n", " ")
     return f"@{a.get('screen_name')}: {text[:100]}", meta, "\n\n".join(body)
+
+
+def article_md(art: dict) -> str:
+    """X Article body (Draft.js blocks, as fxtwitter returns them) → markdown with links and figure captions."""
+    content = art.get("content") or {}
+    em = content.get("entityMap") or []
+    ents = {str(e.get("key")): e.get("value") or {} for e in em} if isinstance(em, list) else {str(k): v for k, v in em.items()}
+    prefix = {"header-one": "## ", "header-two": "### ", "header-three": "#### ", "unordered-list-item": "- ",
+              "ordered-list-item": "1. ", "blockquote": "> "}
+    out = []
+    for b in content.get("blocks") or []:
+        text, kind, ranges = b.get("text") or "", b.get("type"), b.get("entityRanges") or []
+        if kind == "atomic":  # images: keep the caption, it often carries the point of the figure
+            out += [f"_Рисунок: {cap}_" for r in ranges if (cap := ((ents.get(str(r["key"])) or {}).get("data") or {}).get("caption"))]
+            continue
+        u16 = text.encode("utf-16-le")  # Draft.js offsets count UTF-16 units
+        for r in sorted(ranges, key=lambda r: -r["offset"]):
+            e = ents.get(str(r["key"])) or {}
+            if e.get("type") == "LINK" and (url := (e.get("data") or {}).get("url")):
+                a, z = 2 * r["offset"], 2 * (r["offset"] + r["length"])
+                u16 = u16[:a] + f"[{u16[a:z].decode('utf-16-le', 'ignore')}]({url})".encode("utf-16-le") + u16[z:]
+        text = u16.decode("utf-16-le", "ignore")
+        out.append(f"```\n{text}\n```" if kind == "code-block" else prefix.get(kind, "") + text)
+    return "\n\n".join(x for x in out if x.strip())
 
 
 def pdf_text(data: bytes) -> str:
@@ -896,6 +925,8 @@ def cmd_summarize(cat: Catalog, args) -> None:
                 it.update(status="ingested", ingested=TODAY, gaps=gaps)
                 if not gaps:
                     it.pop("gaps")
+                it.pop("entities", None)  # a new text: weave reads it again and re-weaves its topics
+                it.pop("woven", None)
             print(f"  ✓ {it['id']:<40} ${cost:.3f}{change}" + (f"  ⚠ нет разделов: {', '.join(gaps)}" if gaps else ""))
         except Exception as e:  # noqa: BLE001 - leave it triaged, next run retries
             print(f"  ✗ {it['id']:<40} {e}")
