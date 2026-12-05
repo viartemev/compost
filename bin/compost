@@ -1223,10 +1223,23 @@ def regroup(cat: Catalog, cards: list[dict], model: str) -> tuple[dict, float]:
                      f"{(tldr.group(1) if tldr else '')[:300]}")
     lo, hi = max(6, len(cards) // 15), max(12, len(cards) // 8)
     prompt = ((TOOL / "prompts" / "regroup.md").read_text() + f"\n\n# Размер\n\nКонспектов: {len(cards)}. Тем: {lo}–{hi}; "
-              f"в каждой от 3 до {TOPIC_MAX} конспектов.\n\n# Профиль читателя\n\n{(ROOT / 'profile.md').read_text()}"
+              f"в каждой от 3 до {TOPIC_MAX} конспектов, считая те, где тема вторая.\n\n# Профиль читателя\n\n{(ROOT / 'profile.md').read_text()}"
               f"\n\n# Конспекты ({len(cards)})\n\n" + "\n".join(lines))
-    out = claude_p(prompt, model, "Ты проектируешь структуру личной базы знаний.", schema=REGROUP_SCHEMA)
-    res = out["structured_output"]
+    system = "Ты проектируешь структуру личной базы знаний."
+    out = claude_p(prompt, model, system, schema=REGROUP_SCHEMA)
+    res, cost = out["structured_output"], out.get("total_cost_usd", 0)
+    big = [(t, n) for t, n in regroup_sizes(res).most_common() if n > TOPIC_MAX]
+    if big:  # the model keeps the core interests in a few wide topics: one more pass that names them
+        print(f"  темы больше {TOPIC_MAX}: {', '.join(f'{t} ({n})' for t, n in big)}; прошу разбить")
+        retry = claude_p(prompt + "\n\n# Твой прошлый ответ\n\n" + json.dumps(res, ensure_ascii=False)
+                         + f"\n\nВ этих темах больше {TOPIC_MAX} конспектов, считая те, где тема вторая: "
+                         + ", ".join(f"{t} ({n})" for t, n in big)
+                         + ". Разбей каждую на 2–3 темы по смыслу; остальные темы оставь как есть.",
+                         model, system, schema=REGROUP_SCHEMA)
+        cost += retry.get("total_cost_usd", 0)
+        again = retry["structured_output"]
+        if sum(n for n in regroup_sizes(again).values() if n > TOPIC_MAX) < sum(n for _, n in big):
+            res = again
     topics = {slug(t["slug"]): {"title": t["title"].strip(), "about": t["about"].strip()} for t in res["topics"]}
     moved, ids = 0, {i["id"] for i in cards}
     for a in res["assign"]:
@@ -1236,8 +1249,14 @@ def regroup(cat: Catalog, cards: list[dict], model: str) -> tuple[dict, float]:
             moved += ts != it.get("topics")
             it["topics"] = ts
             refresh_card_meta(it)
-    print(f"  темы: {len(topics)}, перенесено конспектов: {moved}, ${out.get('total_cost_usd', 0):.3f}")
-    return topics, out.get("total_cost_usd", 0)
+    print(f"  темы: {len(topics)}, перенесено конспектов: {moved}, ${cost:.3f}")
+    return topics, cost
+
+
+def regroup_sizes(res: dict) -> Counter:
+    """Cards per topic in a regroup answer, second topics included: weave counts a topic's cards the same way."""
+    known = {slug(t["slug"]) for t in res["topics"]}
+    return Counter(t for a in res["assign"] for t in list(dict.fromkeys(s for s in map(slug, a["topics"]) if s in known))[:2])
 
 
 def write_topic(t: str, meta: dict, cards: list[dict], reg: dict, paged: set, topics: dict, model: str) -> tuple[dict, str, float]:
@@ -1509,14 +1528,18 @@ def cmd_weave(cat: Catalog, args) -> None:
 
 SEARCH_STOP = {"для", "как", "что", "это", "при", "без", "или", "где", "про", "the", "and", "for", "with", "how", "what"}
 SEARCH_EVAL = ROOT / "search-eval.jsonl"  # the reader's queries with the sources they must find; `compost find --eval`
+# Cards are Russian, titles English: a Russian query word also matches its English counterpart. Root → prefix.
+SEARCH_SYNONYMS = {"оцен": "eval", "памя": "memor", "поис": "search"}  # not «агент», «код»: agent, Claude Code are in every other title
 
 
-def search_terms(query: str) -> list[str]:
-    """Query words → prefixes that match their word forms: «оценка» → «оцен», «агенты» → «аген», «evals» → «eval»."""
+def search_terms(query: str) -> list[tuple[str, ...]]:
+    """Query words → prefixes that match their word forms: «оценка» → «оцен», «агенты» → «аген», «evals» → «eval»;
+    a Russian word brings its English prefix along: («оцен», «eval»)."""
     out = []
     for w in re.findall(r"\w+", query.lower()):
         if len(w) >= 3 and w not in SEARCH_STOP:
-            out.append(w[:-2] if len(w) > 5 else w[:-1] if len(w) > 4 else w)
+            p = w[:-2] if len(w) > 5 else w[:-1] if len(w) > 4 else w
+            out.append((p,) + tuple(en for ru, en in SEARCH_SYNONYMS.items() if p.startswith(ru)))
     return list(dict.fromkeys(out))
 
 
@@ -1540,7 +1563,7 @@ def search(cat: Catalog, query: str) -> list[dict]:
     docs = [Counter(re.findall(r"\w+", search_text(i))) for i in items]
     lens = [sum(d.values()) for d in docs]
     avg = sum(lens) / len(lens)
-    tfs = [[sum(n for w, n in d.items() if w.startswith(t)) for t in terms] for d in docs]
+    tfs = [[sum(n for w, n in d.items() if w.startswith(t)) for t in terms] for d in docs]  # t: a tuple of prefixes
     df = [sum(1 for tf in tfs if tf[j]) for j in range(len(terms))]
     idf = [math.log(1 + (len(items) - n + 0.5) / (n + 0.5)) for n in df]
     k1, b = 1.2, 0.75

@@ -28,6 +28,9 @@ ITEMS = [
      "gist": "Вводные заметки: attention, KV cache, quantization.", "reason": "Базовый уровень"},
     {"id": "yt-talk", "url": "https://www.youtube.com/watch?v=aaaaaaaaaaa", "type": "youtube", "status": "ingested",
      "verdict": "summary", "score": 7, "title": "A talk", "page": "wiki/sources/A talk.md"},
+    {"id": "gh-evalkit", "url": "https://github.com/acme/evalkit", "type": "github", "status": "triaged",
+     "verdict": "summary", "score": 6, "title": "acme/evalkit — Evals for LLM agents",
+     "gist": "Фреймворк для тестов LLM-приложений."},
     {"id": "a-skipped", "url": "https://example.org/skipped", "type": "article", "status": "skipped",
      "title": "zoekt mirror", "reason": "skip-hosts.txt"},
 ] + [  # filler: «агент» everywhere, so it says little on its own
@@ -77,6 +80,10 @@ def test_dropped_link_is_found_by_its_gist(compost):
 def test_card_text_is_searched_without_its_links(compost):
     assert ids(compost, "песочница") == ["yt-talk"]
     assert "yt-talk" not in ids(compost, "Безопасность")  # ## Связи is generated, not content
+
+
+def test_russian_word_finds_its_english_counterpart(compost):
+    assert ids(compost, "оценка агентов")[0] == "gh-evalkit"  # the title says «Evals», the card never says «оценка»
 
 
 def test_skipped_items_and_stop_words(compost):
