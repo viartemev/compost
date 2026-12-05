@@ -820,8 +820,9 @@ SUMMARY_SCHEMA = {
         "verdict": {"type": "string", "enum": ["read", "summary", "drop"]},
         "score": {"type": "integer", "minimum": 0, "maximum": 10},
         "reason": {"type": "string"},
+        "title": {"type": "string"},
     },
-    "required": ["card", "verdict", "score", "reason"],
+    "required": ["card", "verdict", "score", "reason", "title"],
 }
 
 
@@ -864,6 +865,8 @@ def cmd_summarize(cat: Catalog, args) -> None:
                     archive_card(it)
                     print(f"  🗑 {it['id']:<40}{change}")
                     return
+            if res["title"].strip():  # the captured title named the wrapper (a shop page, a site), not the material
+                it["title"] = res["title"].strip()
             with cat.lock:  # a rewrite keeps its file; a new card is named by its title
                 rel = it["page"] if (it.get("page") or "").startswith("wiki/sources/") else card_path(cat, it)
                 it.update(page=rel)
@@ -968,7 +971,7 @@ def note_name(s: str, n: int = 80) -> str:
     s = re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|#^\[\]]+', " ", s)).strip(" .-—–")
     if len(s) > n:
         s = s[:n].rsplit(" ", 1)[0].rstrip(" ,.;:-—–")
-    return re.sub(r"\.(\w{1,5})$", r"·\1", s)  # "AGENTS.md" would read as a file extension in a link
+    return re.sub(r"\.(\w{1,5})$", "\u2024\\1", s)  # "AGENTS.md" would read as an extension: use a dot look-alike
 
 
 def unique_name(want: str, fallback: str, taken: set) -> str:
@@ -1108,11 +1111,29 @@ def write_topic(t: str, meta: dict, cards: list[dict], reg: dict, paged: set, to
               + ("\n".join(f"- [[topics/{s}|{label(m.get('title') or s)}]] — {m.get('about', '')}" for s, m in topics.items() if s != t) or "—")
               + f"\n\n# Конспекты темы ({len(cards)})\n\n"
               + "\n\n".join(f"## [[sources/{i['id']}]] · {i['verdict']} {i.get('score')}/10\n\n{card_text(i)}" for i in cards))
-    out = claude_p(prompt, model, "Ты пишешь обзорные страницы тем личной базы знаний.", schema=TOPIC_SCHEMA)
-    res = out["structured_output"]
-    body = re.sub(r"^\s*#\s.*\n", "", res["page"].strip() + "\n").strip().split("\n## Источники\n", 1)[0].strip()
+    cost = 0.0
+    for attempt in range(2):  # now and then the model returns only the overview paragraphs: no ideas, no citations
+        out = claude_p(prompt, model, "Ты пишешь обзорные страницы тем личной базы знаний.", schema=TOPIC_SCHEMA)
+        cost += out.get("total_cost_usd", 0)
+        res = out["structured_output"]
+        body = re.sub(r"^\s*#\s.*\n", "", res["page"].strip() + "\n").strip().split("\n## Источники\n", 1)[0].strip()
+        if not thin(body, len(cards)):
+            break
+        prompt += ("\n\n# Важно\n\nПрошлая версия вышла без разделов и ссылок на конспекты. Напиши страницу целиком по "
+                   "формату: обзор, «Ключевые идеи», инструменты, открытые вопросы — со ссылками на источники.")
+    else:
+        raise RuntimeError(f"страница ссылается на {cites(body)} конспектов из {len(cards)}")
     title = meta.get("title") if meta.get("title") not in (None, "", t) else res["title"].strip()  # names stay stable
-    return {"topic": t, "title": title, "about": res["about"].strip(), "updated": TODAY}, body, out.get("total_cost_usd", 0)
+    return {"topic": t, "title": title, "about": res["about"].strip(), "updated": TODAY}, body, cost
+
+
+def cites(body: str) -> int:
+    return len({m.group(2).strip() for m in LINK.finditer(body) if m.group(1) == "sources"})
+
+
+def thin(body: str, n: int) -> bool:
+    """A topic page with only the overview: no sections, or citing too few of its n cards."""
+    return not re.search(r"^## ", body, re.M) or cites(body) < min(n, max(2, n // 2))
 
 
 def topic_files() -> dict[str, Path]:
@@ -1162,7 +1183,8 @@ def write_entities(cards: list[dict], reg: dict, mentions: dict, paged: set, nam
                             for i, note in sorted(ms, key=lambda m: (-(m[0].get("score") or 0), m[0]["id"])))
                 + ("\n\n## Рядом\n\n" + " · ".join(f"[[entities/{names['entities'][b]}|{names['entities'][b]}]] ({n})" for n, b in near) if near else "")
                 + "\n")
-        fm = {"entity": s, "type": e["type"], "aliases": e["aliases"], "sources": len(ms), "updated": TODAY}
+        aliases = e["aliases"] + ([e["name"]] if names["entities"][s] != e["name"] else [])  # find it by its real name
+        fm = {"entity": s, "type": e["type"], "aliases": aliases, "sources": len(ms), "updated": TODAY}
         path = folder / f"{names['entities'][s]}.md"
         if not path.exists() or path.read_text().split("\n---\n", 1)[-1] != f"\n{body}":
             path.write_text(page_with_front(fm, body))
@@ -1250,7 +1272,8 @@ def cmd_weave(cat: Catalog, args) -> None:
 
     def stale(t: str) -> bool:
         return (args.all or args.regroup or t not in files or any(not i.get("woven") for i in live[t])
-                or {to_stem.get(x) for x in cited(files[t])} != {stem(i) for i in live[t]})
+                or {to_stem.get(x) for x in cited(files[t])} != {stem(i) for i in live[t]}
+                or thin(topics[t].get("body") or "", len(live[t])))
     dirty = [t for t in live if stale(t)]
     if dirty:
         print(f"  страницы тем: {len(dirty)}")
