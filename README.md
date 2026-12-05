@@ -66,6 +66,7 @@ compost summarize            # claude -p (sonnet): source cards → wiki/sources
 compost weave [--regroup]    # entities, topic pages, card links, index (sonnet)
 compost pipeline             # intake + capture + triage until nothing new
 compost status | queue | report | set <id> <verdict>
+compost find <words> [--eval]  # keyword search; --eval checks the base's search-eval.jsonl
 compost feedback item <id> <verdict|ok> | topic <slug> <mine|best|not-mine|ok> | why <target> <text>
 compost calibrate            # fold feedback into profile.md
 ```

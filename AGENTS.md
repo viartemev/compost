@@ -21,5 +21,7 @@ Code and prompts for compost; see README.md. User data lives in a separate *base
   `skip-hosts.txt`, the bot owner id). Enable once per clone: `git config core.hooksPath .githooks`.
 - `templates/AGENTS.md` is owned by the tool: `compost init` refreshes it in existing bases.
 - Code, comments, commits in English; prompts and user-facing messages in Russian.
+- Tests: `uvx pytest tests` (each builds its own throwaway base). Search changes: also `compost find --eval` on
+  your base, before and after.
 - Check a change on a throwaway base: `COMPOST_HOME=$(mktemp -d) compost init` → drop a URL into `inbox/` →
   `compost pipeline` → `compost summarize`.

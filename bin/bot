@@ -8,7 +8,7 @@
 - a message with links  -> inbox/ -> (30 s debounce) intake, capture, triage, summarize -> a card with the конспект
 - a reply to a card     -> conversation about that source, full text in context; replies continue the session
 - plain text, no links  -> question to the whole wiki (agentic search over wiki/ and raw/)
-- /find words           -> instant keyword search; /s_<key> opens a card
+- /find words           -> instant keyword search (BM25, dropped links too); /s_<key> opens a card
 - 👍/👎 under a card      -> feedback for calibration; 👍 on a dropped link writes its конспект
 Only TELEGRAM_OWNER_ID is served. Config: ~/.config/compost/bot.env (TELEGRAM_BOT_TOKEN, TELEGRAM_OWNER_ID).
 
@@ -322,26 +322,14 @@ def converse(chat: int, mid: int, question: str, ctx: dict) -> None:
 
 
 def find(chat: int, mid: int, query: str) -> None:
-    # crude stemming so Russian word forms match: "памяти" and "память" share "памя"
-    words = [w[:-2] if len(w) > 5 else w for w in query.lower().split()]
-    if not words:
+    if not compost.search_terms(query):
         send(chat, "Напиши, что искать: <code>/find память агентов</code>", mid)
         return
-    hits = []
-    for it in compost.Catalog().items.values():
-        if it["status"] not in ("triaged", "ingested", "archived"):
-            continue
-        hay = " ".join([it.get("title") or "", it["url"], it.get("reason") or "", " ".join(it.get("topics") or [])])
-        if it.get("page") and (ROOT / it["page"]).exists():
-            hay += (ROOT / it["page"]).read_text()
-        if all(w in hay.lower() for w in words):
-            hits.append(it)
-    order = {"read": 0, "summary": 1, "drop": 2}
-    hits.sort(key=lambda i: (order.get(i.get("verdict"), 3), -(i.get("score") or 0)))
+    hits = compost.search(compost.Catalog(), query)[:10]
     if not hits:
         send(chat, "Ничего не нашёл. Можно спросить словами, без /find: поищу по смыслу.", mid)
         return
-    send(chat, f"<b>Нашёл {len(hits)}</b>\n\n" + "\n".join(link_line(i) for i in hits[:15]), mid)
+    send(chat, f"<b>{html.escape(query)}</b>\n\n" + "\n".join(link_line(i) for i in hits), mid)
 
 
 # ---------------------------------------------------------------- handlers

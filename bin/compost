@@ -17,6 +17,7 @@ import fcntl
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import shutil
@@ -29,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -947,9 +949,10 @@ ENTITY_TYPES = {"concept": "Понятия", "tool": "Инструменты и 
                 "org": "Компании и команды", "person": "Люди"}
 ENTITY_MIN = 2  # an entity gets a page once this many live cards say something about it
 TOPIC_MIN = 2  # a topic gets a page once it has this many live cards
+TOPIC_MAX = 25  # above this a topic page turns into a list: --regroup splits it
 RELATED_MIN = 0.25  # cards are related when they share specific entities, not two hubs like Claude Code and MCP
 ENTITY_BATCH = 12  # cards per extraction call; batches run in sequence so each one sees the entities found before it
-LINK = re.compile(r"\[\[(sources|entities|topics)/([^\]|#]+)([|#][^\]]*)?\]\]")
+LINK = re.compile(r"\[\[(sources|entities|topics)/([^\]|#\\]+)\\?([|#][^\]]*)?\]\]")  # \| inside tables
 ENTITY_SCHEMA = {
     "type": "object",
     "properties": {
@@ -1208,7 +1211,9 @@ def regroup(cat: Catalog, cards: list[dict], model: str) -> tuple[dict, float]:
         tldr = re.search(r"\*\*TL;DR:\*\*\s*(.+)", card_text(i))
         lines.append(f"- {i['id']} | {label(i.get('title') or '', 120)} | {','.join(i.get('topics') or [])} | "
                      f"{(tldr.group(1) if tldr else '')[:300]}")
-    prompt = ((TOOL / "prompts" / "regroup.md").read_text() + f"\n\n# Профиль читателя\n\n{(ROOT / 'profile.md').read_text()}"
+    lo, hi = max(6, len(cards) // 15), max(12, len(cards) // 8)
+    prompt = ((TOOL / "prompts" / "regroup.md").read_text() + f"\n\n# Размер\n\nКонспектов: {len(cards)}. Тем: {lo}–{hi}; "
+              f"в каждой от 3 до {TOPIC_MAX} конспектов.\n\n# Профиль читателя\n\n{(ROOT / 'profile.md').read_text()}"
               f"\n\n# Конспекты ({len(cards)})\n\n" + "\n".join(lines))
     out = claude_p(prompt, model, "Ты проектируешь структуру личной базы знаний.", schema=REGROUP_SCHEMA)
     res = out["structured_output"]
@@ -1252,6 +1257,27 @@ def write_topic(t: str, meta: dict, cards: list[dict], reg: dict, paged: set, to
         raise RuntimeError(f"страница ссылается на {cites(body)} конспектов из {len(cards)}")
     title = meta.get("title") if meta.get("title") not in (None, "", t) else res["title"].strip()  # names stay stable
     return {"topic": t, "title": title, "about": res["about"].strip(), "updated": TODAY}, body, cost
+
+
+def stars(n: int | None) -> str:
+    return "—" if n is None else f"{n / 1000:.1f}k".replace(".0k", "k") if n >= 1000 else str(n)
+
+
+def sources_section(cards: list[dict]) -> str:
+    """The generated end of a topic page: repos as a table (what it is, stars, last push), the rest as a list."""
+    order = sorted(cards, key=lambda i: (-(i.get("score") or 0), -((i.get("meta") or {}).get("stars") or 0), i["id"]))
+    mark = lambda i: f"{'📖 ' if i['verdict'] == 'read' else ''}{i.get('score')}/10"  # noqa: E731
+    out = []
+    if repos := [i for i in order if i["type"] == "github"]:
+        out += ["| Репозиторий | Что это | ★ | Push | Оценка |", "|---|---|---|---|---|"]
+        for i in repos:
+            m = i.get("meta") or {}
+            push = "архив" if m.get("archived") else m.get("pushed") or "—"
+            out.append(f"| [[sources/{stem(i)}\\|{label(m.get('repo') or card_title(i), 50)}]] | "
+                       f"{label(m.get('description') or i.get('gist') or '', 100)} | {stars(m.get('stars'))} | {push} | {mark(i)} |")
+        out.append("")
+    out += [f"- [[sources/{stem(i)}|{label(card_title(i) or i['url'])}]] — {mark(i)}" for i in order if i["type"] != "github"]
+    return "\n".join(out).strip()
 
 
 def cites(body: str) -> int:
@@ -1442,9 +1468,7 @@ def cmd_weave(cat: Catalog, args) -> None:
     for t in live:
         m = topics[t]
         m["sources"] = len(live[t])
-        listing = "\n".join(f"- [[sources/{stem(i)}|{label(card_title(i) or i['url'])}]] — "
-                            f"{'📖 ' if i['verdict'] == 'read' else ''}{i.get('score')}/10"
-                            for i in sorted(live[t], key=lambda i: (-(i.get("score") or 0), i["id"])))
+        listing = sources_section(live[t])
         fm = {"topic": t, "title": m.get("title") or t, "about": m.get("about", ""), "updated": m.get("updated") or TODAY,
               "sources": len(live[t])}
         text = page_with_front(fm, f"# {fm['title']}\n\n{fix_links(m.get('body') or '', resolve)}\n\n## Источники\n\n{listing}\n")
@@ -1462,11 +1486,78 @@ def cmd_weave(cat: Catalog, args) -> None:
     cmd_queue(cat, args)
     cat.save()
     small = sorted(t for t, cs in by_topic.items() if len(cs) < TOPIC_MIN)
+    big = sorted(t for t, cs in live.items() if len(cs) > TOPIC_MAX)
     with (WIKI / "log.md").open("a") as f:
         f.write(f"\n## [{TODAY}] weave | {len(cards)} конспектов, {len(live)} тем (переписано {len(dirty)}), "
                 f"{len(paged)} сущностей\n")
     print(f"готово: {len(live)} тем, {len(paged)} сущностей со страницей из {len(reg)}, ${cost:.2f}"
-          + (f"\n  темы с одним конспектом (без страницы): {', '.join(small)}" if small else ""))
+          + (f"\n  темы с одним конспектом (без страницы): {', '.join(small)}" if small else "")
+          + (f"\n  темы больше {TOPIC_MAX} конспектов, разбей: compost weave --regroup — {', '.join(big)}" if big else ""))
+
+
+# ---------------------------------------------------------------- search
+
+SEARCH_STOP = {"для", "как", "что", "это", "при", "без", "или", "где", "про", "the", "and", "for", "with", "how", "what"}
+SEARCH_EVAL = ROOT / "search-eval.jsonl"  # the reader's queries with the sources they must find; `compost find --eval`
+
+
+def search_terms(query: str) -> list[str]:
+    """Query words → prefixes that match their word forms: «оценка» → «оцен», «агенты» → «аген», «evals» → «eval»."""
+    out = []
+    for w in re.findall(r"\w+", query.lower()):
+        if len(w) >= 3 and w not in SEARCH_STOP:
+            out.append(w[:-2] if len(w) > 5 else w[:-1] if len(w) > 4 else w)
+    return list(dict.fromkeys(out))
+
+
+def search_text(it: dict) -> str:
+    """What a search sees: the title three times (it names the thing), gist, reason, topics, description, the card."""
+    m = it.get("meta") or {}
+    title = it.get("title") or ""
+    parts = [title] * 3 + [it["url"], it.get("gist") or "", it.get("reason") or "", " ".join(it.get("topics") or []),
+                           m.get("description") or ""]
+    if it.get("page") and (ROOT / it["page"]).exists():
+        parts.append(card_text(it))
+    return " ".join(parts).lower()
+
+
+def search(cat: Catalog, query: str) -> list[dict]:
+    """BM25 over every judged item, dropped ones included; a word matches by prefix, any word counts, best first."""
+    terms = search_terms(query)
+    items = [i for i in cat.items.values() if i["status"] in ("triaged", "ingested", "archived")]
+    if not terms or not items:
+        return []
+    docs = [Counter(re.findall(r"\w+", search_text(i))) for i in items]
+    lens = [sum(d.values()) for d in docs]
+    avg = sum(lens) / len(lens)
+    tfs = [[sum(n for w, n in d.items() if w.startswith(t)) for t in terms] for d in docs]
+    df = [sum(1 for tf in tfs if tf[j]) for j in range(len(terms))]
+    idf = [math.log(1 + (len(items) - n + 0.5) / (n + 0.5)) for n in df]
+    k1, b = 1.2, 0.75
+    scored = []
+    for it, tf, n in zip(items, tfs, lens):
+        score = sum(idf[j] * f * (k1 + 1) / (f + k1 * (1 - b + b * n / avg)) for j, f in enumerate(tf) if f)
+        if score:
+            scored.append((score, it))
+    return [it for _, it in sorted(scored, key=lambda x: -x[0])]
+
+
+def cmd_find(cat: Catalog, args) -> None:
+    if not args.eval:
+        for it in search(cat, " ".join(args.query))[: args.limit]:
+            print(f"  {it.get('verdict') or '-':<7} {it['id']:<44} {(it.get('title') or it['url'])[:70]}")
+        return
+    if not SEARCH_EVAL.exists():
+        sys.exit(f"нет {SEARCH_EVAL.name}: строки вида {{\"q\": \"запрос\", \"expect\": [\"кусок заголовка\", ...]}}")
+    cases = [json.loads(ln) for ln in SEARCH_EVAL.read_text().splitlines() if ln.strip()]
+    found = total = 0
+    for c in cases:
+        titles = [(i.get("title") or "").lower() for i in search(cat, c["q"])[: args.limit]]
+        hit = [e for e in c["expect"] if any(e.lower() in t for t in titles)]
+        found, total = found + len(hit), total + len(c["expect"])
+        miss = [e for e in c["expect"] if e not in hit]
+        print(f"  {len(hit)}/{len(c['expect'])}  {c['q']}" + (f"   не нашёл: {', '.join(miss)}" if miss else ""))
+    print(f"recall@{args.limit}: {found}/{total} = {100 * found // max(total, 1)}%")
 
 
 # ---------------------------------------------------------------- lint helpers
@@ -1591,7 +1682,7 @@ def cmd_import_safari(cat: Catalog, args) -> None:
     print(f"{out.relative_to(ROOT)}: {len(rows)} вкладок")
 
 
-READ_ONLY = {"status", "due", "report"}
+READ_ONLY = {"status", "due", "report", "find"}
 
 
 # ---------------------------------------------------------------- feedback and calibration
@@ -1800,6 +1891,10 @@ def main() -> None:
         sub.add_parser(name, help=h).add_argument("ids", nargs="+")
     sub.add_parser("queue", help="regenerate wiki/queue.md")
     sub.add_parser("status", help="counts by status/type/verdict")
+    p = sub.add_parser("find", help="search the base: compost find <words>; --eval checks search-eval.jsonl")
+    p.add_argument("query", nargs="*")
+    p.add_argument("--eval", action="store_true")
+    p.add_argument("--limit", type=int, default=10)
     p = sub.add_parser("report", help="HTML triage report for review")
     p.add_argument("--no-open", action="store_true")
     p = sub.add_parser("import-safari", help="iCloud tabs from Safari → inbox/")
@@ -1814,7 +1909,7 @@ def main() -> None:
         fcntl.flock(lock, fcntl.LOCK_EX)
     cat = Catalog()
     {"intake": cmd_intake, "pipeline": cmd_pipeline, "capture": cmd_capture, "triage": cmd_triage, "set": cmd_set, "summarize": cmd_summarize, "weave": cmd_weave,
-     "due": cmd_due, "refresh": cmd_refresh, "keep": cmd_keep, "archive": cmd_archive, "queue": cmd_queue, "status": cmd_status, "report": cmd_report,
+     "due": cmd_due, "refresh": cmd_refresh, "keep": cmd_keep, "archive": cmd_archive, "queue": cmd_queue, "status": cmd_status, "report": cmd_report, "find": cmd_find,
      "import-safari": cmd_import_safari, "sync": cmd_sync,
      "feedback": cmd_feedback, "calibrate": cmd_calibrate}[args.cmd](cat, args)
 

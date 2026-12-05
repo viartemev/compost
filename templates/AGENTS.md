@@ -27,6 +27,7 @@ the prompts `prompts/triage.md`, `prompts/summarize.md`); it works on the base i
 | `profile.md` | reader's interests and calibration examples; triage and summarize read it | human, agent (calibrate) |
 | `skip-hosts.txt` | hosts never captured (e.g. corporate) | human |
 | `feedback.jsonl` | the reader's corrections (👍/👎 in the bot, answers to the agent); `compost calibrate` folds them into the profile | `compost feedback` |
+| `search-eval.jsonl` | the reader's search queries with the sources each must find; `compost find --eval` | human, agent |
 | `AGENTS.md` | these instructions, refreshed by `compost init` | the tool |
 
 Item types: `article`, `github`, `youtube`, `x`. Statuses: `new → captured | failed | skipped → triaged → ingested → archived`
@@ -54,6 +55,7 @@ compost summarize [ids]      # claude -p (sonnet) source cards for read/summary 
                              # a card missing a required section is retried once, then on the next run
 compost weave [--regroup]    # entities, topic pages, card links, index (sonnet); --regroup re-cuts all topics
 compost status
+compost find <words>         # keyword search (BM25 by prefix, dropped links too); --eval checks search-eval.jsonl
 compost sync                 # commit the base, pull --rebase, push (one writing machine at a time)
 ```
 
@@ -148,6 +150,7 @@ before any card is written:
    `compost feedback item <id> <read|summary|drop>` and the reader's words with `compost feedback why <id> <text>`;
    then `compost calibrate` and `compost triage --again`.
 4. `compost summarize`, then `compost weave`. Report counts and cost.
+5. `compost find --eval`: recall must not fall below the last run; a miss means a card or the search needs fixing.
 
 ### By hand (agent): when the reader disputes a score in a conversation
 
@@ -160,7 +163,8 @@ before any card is written:
 
 ## Query (agent)
 
-Read `wiki/index.md` → relevant topics and entities → source cards → `raw/` only if detail is missing. Answer in Russian with
+Read `wiki/index.md` → relevant topics and entities → source cards → `raw/` only if detail is missing. For a name or a
+term, `compost find <words>` ranks every judged link, dropped ones included. Answer in Russian with
 `[[sources/<id>]]` citations. If the answer is a useful synthesis that the wiki lacks, offer to file it into a topic page.
 
 ## Lint (agent, weekly)
@@ -170,6 +174,7 @@ Read `wiki/index.md` → relevant topics and entities → source cards → `raw/
    - others: is it still relevant given newer sources in the same topic?
    - Decide per item: `compost keep <id>` or `compost archive <id>`, then `compost weave`: topic pages that cited
      an archived card are rewritten.
-2. Health checks: `compost weave` prints topics with a single card (merge them: `compost weave --regroup`);
+2. Health checks: `compost weave` prints topics with a single card and topics over 25 cards (both: `compost weave
+   --regroup`, which re-cuts topics to the base's size);
    look for duplicate entities in `wiki/index.md` and contradictions between topic pages; fix the prompts, not pages.
 3. Append `## [YYYY-MM-DD] lint | kept N, archived M, merged K` to `wiki/log.md`.
