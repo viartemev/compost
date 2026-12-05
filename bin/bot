@@ -661,7 +661,10 @@ def run() -> None:
                     if cq["from"]["id"] != owner:
                         continue
                     data = cq["data"]
-                    tg("answerCallbackQuery", callback_query_id=cq["id"], text="Принял")
+                    try:  # only stops the button spinner; a press that waited out a restart is too old to ack
+                        tg("answerCallbackQuery", callback_query_id=cq["id"], text="Принял")
+                    except RuntimeError as e:
+                        log(f"callback {data}: ack failed ({e}), handling it anyway")
                     if data.startswith("v:"):
                         _, verdict, short = data.split(":", 2)
                         work.submit(job, override, cq, verdict, short)
