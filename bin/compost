@@ -826,12 +826,24 @@ SUMMARY_SCHEMA = {
 }
 
 
+def card_gaps(it: dict, card: str, verdict: str) -> list[str]:
+    """Sections prompts/summarize.md requires for this source that the card lacks."""
+    need = ["**TL;DR:**", "## Главное", "## Что взять себе"]
+    if it["type"] == "youtube" and "\n## Transcript" in (ROOT / it["raw"]).read_text():
+        need.append("## Таймкоды")
+    if it["type"] == "github":
+        need.append("## Статус")
+    if verdict == "read":
+        need.append("## Зачем целиком")
+    return [n.strip("#*: ") for n in need if n not in card]
+
+
 def cmd_summarize(cat: Catalog, args) -> None:
     """Write wiki/sources/<id>.md (the конспект) for kept items: claude -p with prompts/summarize.md."""
     ids = set(args.ids)
     states = ("triaged", "ingested") if args.force else ("triaged",)
-    todo = [i for i in cat.items.values() if i["status"] in states and i.get("verdict") in ("read", "summary")
-            and (not ids or i["id"] in ids)]
+    todo = [i for i in cat.items.values() if (i["status"] in states or (i["status"] == "ingested" and i.get("gaps")))
+            and i.get("verdict") in ("read", "summary") and (not ids or i["id"] in ids)]
     if not todo:
         print("нечего конспектировать")
         return
@@ -842,7 +854,8 @@ def cmd_summarize(cat: Catalog, args) -> None:
     def one(it: dict) -> None:
         vid = it["id"][3:] if it["type"] == "youtube" else None
         prompt = (f"{rubric}\n\n# Профиль читателя\n\n{profile}\n\n# Источник\n\n"
-                  f"Вердикт триажа: {it['verdict']} ({it.get('score')}/10) — {it.get('reason')}\n"
+                  + (f"Вердикт читателя (окончательный): {it['verdict']}\n" if it.get("override") else
+                     f"Вердикт триажа: {it['verdict']} ({it.get('score')}/10) — {it.get('reason')}\n")
                   + (f"YouTube id для ссылок-таймкодов: {vid}\n" if vid else "")
                   + f"\n{(ROOT / it['raw']).read_text()}")
         sources = context_of(cat, it)
@@ -852,8 +865,16 @@ def cmd_summarize(cat: Catalog, args) -> None:
             for c in sources:
                 prompt += f"\n## {c.get('title')} ({c['url']})\n\n{body_of(c)[:CONTEXT_CHARS]}\n"
         try:
-            out = claude_p(prompt, args.model, "Ты пишешь конспекты источников для личной базы знаний.", schema=SUMMARY_SCHEMA)
-            res = out["structured_output"]
+            cost = 0.0
+            for attempt in range(2):  # the model now and then leaves out a required section: ask once more
+                out = claude_p(prompt, args.model, "Ты пишешь конспекты источников для личной базы знаний.", schema=SUMMARY_SCHEMA)
+                cost += out.get("total_cost_usd", 0)
+                res = out["structured_output"]
+                gaps = card_gaps(it, res["card"], it["verdict"] if it.get("override") else res["verdict"])
+                if not gaps or (res["verdict"] == "drop" and not it.get("override")):
+                    break
+                prompt += (f"\n\n# Важно\n\nВ прошлой версии конспекта не было разделов: {', '.join(gaps)}. "
+                           "Верни конспект целиком по формату, с ними.")
             change = ""
             with cat.lock:  # the final verdict comes from the model that read everything; a manual verdict still wins
                 if not it.get("override"):
@@ -871,9 +892,11 @@ def cmd_summarize(cat: Catalog, args) -> None:
                 rel = it["page"] if (it.get("page") or "").startswith("wiki/sources/") else card_path(cat, it)
                 it.update(page=rel)
             (ROOT / rel).write_text(source_card(it, res["card"], sources))
-            with cat.lock:
-                it.update(status="ingested", ingested=TODAY)
-            print(f"  ✓ {it['id']:<40} ${out.get('total_cost_usd', 0):.3f}{change}")
+            with cat.lock:  # a card that still misses sections is written, and the next `summarize` retries it
+                it.update(status="ingested", ingested=TODAY, gaps=gaps)
+                if not gaps:
+                    it.pop("gaps")
+            print(f"  ✓ {it['id']:<40} ${cost:.3f}{change}" + (f"  ⚠ нет разделов: {', '.join(gaps)}" if gaps else ""))
         except Exception as e:  # noqa: BLE001 - leave it triaged, next run retries
             print(f"  ✗ {it['id']:<40} {e}")
 
@@ -1074,6 +1097,79 @@ def extract_entities(cat: Catalog, todo: list[dict], reg: dict, model: str) -> f
     return cost
 
 
+CLEAN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "merge": {"type": "array", "items": {"type": "object", "properties": {
+            "into": {"type": "string"}, "from": {"type": "array", "items": {"type": "string"}}}, "required": ["into", "from"]}},
+        "drop": {"type": "array", "items": {"type": "object", "properties": {
+            "slug": {"type": "string"}, "why": {"type": "string"}}, "required": ["slug", "why"]}},
+        "rename": {"type": "array", "items": {"type": "object", "properties": {
+            "slug": {"type": "string"}, "name": {"type": "string"}}, "required": ["slug", "name"]}},
+    },
+    "required": ["merge", "drop", "rename"],
+}
+
+
+def clean_entities(cat: Catalog, cards: list[dict], reg: dict, model: str) -> tuple[dict, float]:
+    """One pass over the registry: merge duplicates anywhere; drop non-entities and fix names among the unchecked.
+    Returns old slug → slug it became (None: dropped)."""
+    count: dict[str, int] = {}
+    for i in cards:
+        for e in i.get("entities") or []:
+            count[e["slug"]] = count.get(e["slug"], 0) + 1
+    rows = "\n".join(f"- {s} | {e['name']} | {e['type']} | {', '.join(e['aliases'])} | {count.get(s, 0)} | {e['about']}"
+                     + ("" if e.get("checked") else " [new]") for s, e in sorted(reg.items()))
+    prompt = ((TOOL / "prompts" / "entities-clean.md").read_text()
+              + f"\n\n# Реестр ({len(reg)})\n\n{rows}")
+    out = claude_p(prompt, model, "Ты ведёшь реестр сущностей личной базы знаний.", schema=CLEAN_SCHEMA)
+    res = out["structured_output"]
+    new = {s for s, e in reg.items() if not e.get("checked")}
+    moved: dict[str, str | None] = {}
+    for g in res["merge"]:
+        into = g["into"]
+        for s in g["from"]:
+            if into in reg and s in reg and s != into and s not in moved:
+                e = reg.pop(s)
+                reg[into]["aliases"] = sorted((set(reg[into]["aliases"]) | set(e["aliases"]) | {e["name"]}) - {reg[into]["name"]})
+                moved[s] = into
+                print(f"  склеено: {e['name']} → {reg[into]['name']}")
+    for d in res["drop"]:
+        if d["slug"] in reg and d["slug"] in new:
+            print(f"  удалено: {reg.pop(d['slug'])['name']} — {d['why']}")
+            moved[d["slug"]] = None
+    for r in res["rename"]:
+        s, name = r["slug"], r["name"].strip()
+        if s in reg and s in new and name and name != reg[s]["name"]:
+            print(f"  переименовано: {reg[s]['name']} → {name}")
+            reg[s]["aliases"] = sorted((set(reg[s]["aliases"]) | {reg[s]["name"]}) - {name})
+            reg[s]["name"] = name
+    for e in reg.values():
+        e["checked"] = True
+
+    def final(s: str) -> str | None:
+        while s in moved:
+            if moved[s] is None:
+                return None
+            s = moved[s]
+        return s
+    moved = {s: final(s) for s in moved}
+    for i in cat.items.values():
+        if i.get("entities"):
+            ents, seen = [], set()
+            for e in i["entities"]:
+                s = moved.get(e["slug"], e["slug"]) if e["slug"] in moved else e["slug"]
+                if s and s not in seen:
+                    seen.add(s)
+                    ents.append({"slug": s, "note": e["note"]})
+            i["entities"] = ents
+    ENTITIES.write_text(json.dumps(reg, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+    cat.save()
+    print(f"  реестр: склеено {sum(1 for v in moved.values() if v)}, удалено {sum(1 for v in moved.values() if v is None)}, "
+          f"${out.get('total_cost_usd', 0):.3f}")
+    return moved, out.get("total_cost_usd", 0)
+
+
 def regroup(cat: Catalog, cards: list[dict], model: str) -> tuple[dict, float]:
     """Re-cut the topics of the whole base (Sonnet, one call) and re-assign every card."""
     lines = []
@@ -1245,6 +1341,11 @@ def cmd_weave(cat: Catalog, args) -> None:
     if todo := [i for i in cards if "entities" not in i]:
         print(f"weave: сущности для {len(todo)} конспектов, модель {args.model}")
         cost += extract_entities(cat, todo, reg, args.model)
+    old_names = {s: note_name(e["name"]) for s, e in reg.items()}  # pages the cleanup may rename or merge away
+    moved: dict = {}
+    if any(not e.get("checked") for e in reg.values()):
+        moved, c = clean_entities(cat, cards, reg, args.model)
+        cost += c
     (WIKI / "topics").mkdir(exist_ok=True)
     fresh = {}
     if args.regroup:
@@ -1304,6 +1405,9 @@ def cmd_weave(cat: Catalog, args) -> None:
     resolve = {"sources": to_stem,
                "topics": {k: v for t, v in names["topics"].items() for k in (t, v)},
                "entities": {k: v for s, v in names["entities"].items() for k in (s, v)}}
+    for s, old in old_names.items():  # links to a page that was merged or renamed follow it
+        if (to := names["entities"].get(moved.get(s, s) if s in moved else s)) and old not in resolve["entities"]:
+            resolve["entities"][old] = to
     for t in live:
         m = topics[t]
         m["sources"] = len(live[t])

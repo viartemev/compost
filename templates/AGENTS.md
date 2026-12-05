@@ -50,7 +50,8 @@ compost intake               # inbox/* → catalog (normalise, dedupe, skip corp
 compost capture [--retry]    # fetch content → raw/ (links inside tweets become new items: run twice)
 compost triage               # claude -p (haiku) verdicts by prompts/triage.md + profile.md
 compost report               # HTML for human review → `compost set <id> <verdict> ...`
-compost summarize [ids]      # claude -p (sonnet) source cards for read/summary items → wiki/sources/
+compost summarize [ids]      # claude -p (sonnet) source cards for read/summary items → wiki/sources/;
+                             # a card missing a required section is retried once, then on the next run
 compost weave [--regroup]    # entities, topic pages, card links, index (sonnet); --regroup re-cuts all topics
 compost status
 compost sync                 # commit the base, pull --rebase, push (one writing machine at a time)
@@ -70,7 +71,9 @@ log: `~/Library/Logs/compost-bot.log`. The bot does not ingest: wiki pages are w
 `compost weave` builds everything above the cards; run it after `summarize` (weekly is enough):
 
 1. Entities: Sonnet reads new cards in batches with the registry (`entities.json`) and names 2–6 entities per card
-   with a one-line note. Code merges spellings and aliases; an entity gets a page once ≥ 2 cards mention it.
+   with a one-line note. Only established terms and named things are entities; theses belong in topic pages. Code
+   merges spellings and aliases; an entity gets a page once ≥ 2 cards mention it. When the registry has unchecked
+   entities, one more call cleans it (prompts/entities-clean.md): merges duplicates, drops non-entities, fixes names.
 2. Topics: a topic gets a page once it has ≥ 2 cards. A page is rewritten when a card joined or left it; Sonnet
    integrates the cards into the current text (prompts/weave.md), code appends the source list.
    `--regroup` re-cuts the topics of the whole base first (prompts/regroup.md): use it when topics sprawl.
