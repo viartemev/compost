@@ -338,7 +338,10 @@ def answer_review(cq: dict, data: str) -> None:
         kind, label = "topic", TOPIC_BUTTON[answer]
     else:
         _, kind, answer, short = parts
-        it = by_key(compost.Catalog(), short)
+        cat = compost.Catalog()
+        it = by_key(cat, short)
+        if it and it.get("alias") in cat.items:  # asked about a product page that has since become its repo
+            it = cat.items[it["alias"]]
         label = REVIEW_BUTTON.get(answer, "👌 как у модели") + (" — как у модели" if it and answer == it.get("verdict") else "")
         target = (it or {}).get("id")
     if not target:
@@ -564,6 +567,8 @@ def on_message(msg: dict, pending: list, chat_pool: ThreadPoolExecutor, work_poo
 
     if (ctx := reply_context(msg)) is not None:
         if ctx.get("review") and text:  # "9", "9 потому что ...", or just the reason: the strongest calibration signal
+            if (page := compost.Catalog().items.get(ctx["target"])) and page.get("alias"):
+                ctx = ctx | {"target": page["alias"]}
             score = re.match(r"^\s*(10|[0-9])\s*(?:/\s*10)?\s*(?:$|[,.:;—–-]\s*(.*)$)", text, re.S)
             if score and ctx["review"] != "topic":
                 work_pool.submit(job, compost_cmd, "feedback", ctx["review"], ctx["target"], score.group(1))
