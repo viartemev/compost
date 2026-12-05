@@ -579,7 +579,8 @@ def cmd_intake(cat: Catalog, args) -> None:
 
 def cmd_capture(cat: Catalog, args) -> None:
     want = {"new"} | ({"failed"} if args.retry else set())
-    todo = [i for i in cat.items.values() if i["status"] in want and (not args.type or i["type"] == args.type)]
+    todo = [i for i in cat.items.values() if i["status"] in want and (not args.type or i["type"] == args.type)
+            and not (i.get("override") and i.get("verdict") == "drop")]  # the reader dropped it: don't fetch it back
     todo = todo[: args.limit] if args.limit else todo
     if not todo:
         print("нечего скачивать")

@@ -3,8 +3,10 @@
 Run: uvx pytest tests
 """
 
+import argparse
 import importlib.machinery
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -69,3 +71,14 @@ def test_folder_without_readme_falls_back_to_repo(c, monkeypatch):
     title, _, body = c.capture_github({"url": "https://github.com/o/r/tree/main/agents/wiki"})
     assert title == "o/r — A collection of quickstarts"
     assert "Root README" in body
+
+
+def test_retry_skips_what_the_reader_dropped(c, monkeypatch):
+    (c.ROOT / "catalog.jsonl").write_text("".join(json.dumps(i) + "\n" for i in [
+        {"id": "a-down", "url": "https://example.org/down", "type": "article", "status": "failed"},
+        {"id": "a-dropped", "url": "https://example.org/dropped", "type": "article", "status": "failed",
+         "verdict": "drop", "override": True}]))
+    fetched = []
+    monkeypatch.setattr(c, "capture_one", lambda cat, it: fetched.append(it["id"]))
+    c.cmd_capture(c.Catalog(), argparse.Namespace(retry=True, type=None, limit=None, workers=1))
+    assert fetched == ["a-down"]
