@@ -754,7 +754,8 @@ def cmd_set(cat: Catalog, args) -> None:
     for iid, verdict in pairs:
         it = cat.items.get(iid.strip())
         if it and verdict.strip() in ("read", "summary", "drop"):
-            it.update(verdict=verdict.strip(), override=True)
+            lo, hi = SCORE_BAND[verdict.strip()]
+            it.update(verdict=verdict.strip(), override=True, score=min(max(it.get("score") or lo, lo), hi))
             if it["verdict"] == "drop":
                 archive_card(it)
             refresh_card_meta(it)
