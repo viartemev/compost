@@ -16,9 +16,9 @@ the prompts `prompts/triage.md`, `prompts/summarize.md`); it works on the base i
 | `inbox/` | drop anything with URLs: .txt/.md/.tsv/.html/.json exports, pasted lists | human, bot |
 | `catalog.jsonl` | one record per URL: state, verdict, meta | **only `compost`** |
 | `raw/<type>/<id>.md` | captured content (article text, README, transcript, tweet) | `compost capture`; immutable |
-| `wiki/sources/<id>.md` | one card (конспект) per kept source | `compost summarize` (prompts/summarize.md) |
-| `wiki/topics/<slug>.md` | synthesis per topic, linking sources | `compost weave` (prompts/weave.md) |
-| `wiki/entities/<slug>.md` | concept, tool, model, org or person met in ≥ 2 cards: what it is, where it appears | `compost weave` |
+| `wiki/sources/<title>.md` | one card (конспект) per kept source | `compost summarize` (prompts/summarize.md) |
+| `wiki/topics/<title>.md` | synthesis per topic, linking sources | `compost weave` (prompts/weave.md) |
+| `wiki/entities/<name>.md` | concept, tool, model, org or person met in ≥ 2 cards: what it is, where it appears | `compost weave` |
 | `entities.json` | entity registry: slug → name, type, aliases, one-line about | **only `compost`** |
 | `wiki/index.md` | topics and entities | `compost weave` |
 | `wiki/log.md` | append-only chronology | `compost weave`, agent |
@@ -81,7 +81,8 @@ Topic and entity pages, `## Связи` in cards and the index are generated: do
 To change them, change the tool's prompts or the cards. If a card is wrong, fix `prompts/summarize.md` or
 `profile.md` and run `compost summarize --force <id>`, then `compost weave`.
 
-The wiki is an Obsidian vault: open `wiki/` as a vault (links are `[[sources/<id>|title]]`, graph view works).
+Pages are named by title, because Obsidian shows file names in the graph, the file list and tabs; the id or slug is
+in each page's frontmatter (`id`, `topic`, `entity`). The wiki is an Obsidian vault: open `wiki/` as a vault.
 
 ### Source card template (what `prompts/summarize.md` produces)
 

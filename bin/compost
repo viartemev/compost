@@ -636,7 +636,7 @@ def review_after(it: dict, shelf: str) -> str | None:
 
 
 def known_topics(cat: Catalog) -> list[str]:
-    t = {p.stem for p in (WIKI / "topics").glob("*.md")}
+    t = set(topic_files())
     for i in cat.items.values():  # dropped items keep stale slugs: not a reason to reuse them
         if i["status"] in ("triaged", "ingested") and i.get("verdict") in ("read", "summary"):
             t.update(i.get("topics") or [])
@@ -645,7 +645,8 @@ def known_topics(cat: Catalog) -> list[str]:
 
 def topics_brief(cat: Catalog) -> str:
     """Known topic slugs for triage, with the one-line scope of those that have a page."""
-    rows = [(t, front(WIKI / "topics" / f"{t}.md").get("about")) for t in known_topics(cat)]
+    files = topic_files()
+    rows = [(t, front(files[t]).get("about") if t in files else None) for t in known_topics(cat)]
     return "\n".join(f"- {t}" + (f" — {a}" if a else "") for t, a in rows) or "—"
 
 
@@ -863,10 +864,12 @@ def cmd_summarize(cat: Catalog, args) -> None:
                     archive_card(it)
                     print(f"  🗑 {it['id']:<40}{change}")
                     return
-            page = WIKI / "sources" / f"{it['id']}.md"
-            page.write_text(source_card(it, res["card"], sources))
+            with cat.lock:  # a rewrite keeps its file; a new card is named by its title
+                rel = it["page"] if (it.get("page") or "").startswith("wiki/sources/") else card_path(cat, it)
+                it.update(page=rel)
+            (ROOT / rel).write_text(source_card(it, res["card"], sources))
             with cat.lock:
-                it.update(status="ingested", ingested=TODAY, page=str(page.relative_to(ROOT)))
+                it.update(status="ingested", ingested=TODAY)
             print(f"  ✓ {it['id']:<40} ${out.get('total_cost_usd', 0):.3f}{change}")
         except Exception as e:  # noqa: BLE001 - leave it triaged, next run retries
             print(f"  ✗ {it['id']:<40} {e}")
@@ -879,7 +882,8 @@ def cmd_summarize(cat: Catalog, args) -> None:
 
 # ---------------------------------------------------------------- weave: entities, topic pages, links, index
 # Cards are written by `summarize`; `weave` builds the layer across them. The model only reads and writes prose;
-# merging names, every link and every list are code, so links point to pages that exist.
+# merging names, every link and every list are code, so links point to pages that exist. Pages are named by title:
+# Obsidian shows file names in the graph, the file list and tabs. Prompts and the catalog keep ids and slugs.
 
 ENTITIES = ROOT / "entities.json"  # slug -> {name, type, aliases, about}; written only by compost
 ENTITY_TYPES = {"concept": "Понятия", "tool": "Инструменты и продукты", "model": "Модели",
@@ -958,12 +962,58 @@ def label(s: str, n: int = 90) -> str:
     return s if len(s) <= n else s[: n - 1].rstrip() + "…"
 
 
-def fix_links(text: str, valid: dict[str, set]) -> str:
-    """Unlink [[kind/slug]] that does not point to a live page: keep its label as plain text."""
+def note_name(s: str, n: int = 80) -> str:
+    """A readable file name for a wiki page, without the characters the OS or Obsidian links forbid."""
+    s = re.sub(r"\s*[:?!|]+\s+", " — ", s or "")  # "Title: subtitle", "Question? Answer" keep their break
+    s = re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|#^\[\]]+', " ", s)).strip(" .-—–")
+    if len(s) > n:
+        s = s[:n].rsplit(" ", 1)[0].rstrip(" ,.;:-—–")
+    return re.sub(r"\.(\w{1,5})$", r"·\1", s)  # "AGENTS.md" would read as a file extension in a link
+
+
+def unique_name(want: str, fallback: str, taken: set) -> str:
+    name = note_name(want) or fallback
+    if name.lower() in taken:  # macOS disks ignore case
+        name = f"{name} ({fallback})"
+    taken.add(name.lower())
+    return name
+
+
+def card_title(it: dict) -> str:
+    t = it.get("title") or ""
+    return re.sub(r"^[^/\s]+/", "", t) if it["type"] == "github" else t  # "owner/repo — what" → "repo — what"
+
+
+def card_path(cat: Catalog, it: dict) -> str:
+    """Where a new card goes: wiki/sources/<title>.md, unique among the cards."""
+    taken = {Path(i["page"]).stem.lower() for i in cat.items.values() if i.get("page") and i is not it}
+    return f"wiki/sources/{unique_name(card_title(it), it['id'], taken)}.md"
+
+
+def stem(it: dict) -> str:
+    return Path(it["page"]).stem
+
+
+def name_cards(cards: list[dict]) -> dict[str, str]:
+    """Give every card its readable file name (titles change; older bases used ids). Returns old stem → new stem."""
+    moved, taken = {}, set()
+    for it in sorted(cards, key=lambda i: i["id"]):
+        want = f"wiki/sources/{unique_name(card_title(it), it['id'], taken)}.md"
+        src, dst = ROOT / it["page"], ROOT / want
+        if want == it["page"] or (dst.exists() and not src.samefile(dst)):
+            continue
+        src.rename(dst)
+        moved[src.stem] = dst.stem
+        it["page"] = want
+    return moved
+
+
+def fix_links(text: str, resolve: dict[str, dict]) -> str:
+    """Point [[kind/target]] at the current file of an id, slug or old name; unlink what has no live page."""
     def sub(m: re.Match) -> str:
         kind, target, tail = m.group(1), m.group(2).strip(), m.group(3) or ""
-        if target in valid[kind]:
-            return m.group(0)
+        if to := resolve[kind].get(target):
+            return f"[[{kind}/{to}{tail}]]"
         return tail[1:] if tail.startswith("|") else target
     return LINK.sub(sub, text)
 
@@ -1045,9 +1095,9 @@ def regroup(cat: Catalog, cards: list[dict], model: str) -> tuple[dict, float]:
     return topics, out.get("total_cost_usd", 0)
 
 
-def write_topic(t: str, meta: dict, cards: list[dict], reg: dict, paged: set, topics: dict, model: str) -> tuple[dict, float]:
-    page = WIKI / "topics" / f"{t}.md"
-    current = page.read_text().split("\n---\n", 1)[-1].split("\n## Источники\n", 1)[0].strip() if page.exists() else ""
+def write_topic(t: str, meta: dict, cards: list[dict], reg: dict, paged: set, topics: dict, model: str) -> tuple[dict, str, float]:
+    """Sonnet writes the synthesis of one topic. Links in it are still ids and slugs: the caller resolves them."""
+    current = meta.get("body") or ""
     ents = sorted({e["slug"] for i in cards for e in i.get("entities") or [] if e["slug"] in paged})
     prompt = ((TOOL / "prompts" / "weave.md").read_text()
               + f"\n\n# Тема\n\nslug: {t}\nназвание: {meta.get('title') or t}\nчто входит: {meta.get('about') or '—'}\n"
@@ -1055,29 +1105,35 @@ def write_topic(t: str, meta: dict, cards: list[dict], reg: dict, paged: set, to
               + "\n# Сущности (можно ссылаться)\n\n"
               + ("\n".join(f"- [[entities/{s}|{label(reg[s]['name'])}]] — {reg[s]['about']}" for s in ents) or "—")
               + "\n\n# Другие темы (можно ссылаться)\n\n"
-              + ("\n".join(f"- [[topics/{s}|{label(m['title'])}]] — {m.get('about', '')}" for s, m in topics.items() if s != t) or "—")
+              + ("\n".join(f"- [[topics/{s}|{label(m.get('title') or s)}]] — {m.get('about', '')}" for s, m in topics.items() if s != t) or "—")
               + f"\n\n# Конспекты темы ({len(cards)})\n\n"
               + "\n\n".join(f"## [[sources/{i['id']}]] · {i['verdict']} {i.get('score')}/10\n\n{card_text(i)}" for i in cards))
     out = claude_p(prompt, model, "Ты пишешь обзорные страницы тем личной базы знаний.", schema=TOPIC_SCHEMA)
     res = out["structured_output"]
-    valid = {"sources": {i["id"] for i in cards}, "entities": paged, "topics": set(topics)}
-    body = re.sub(r"^\s*#\s.*\n", "", res["page"].strip() + "\n").strip()
-    body = fix_links(body.split("\n## Источники\n", 1)[0].strip(), valid)
-    listing = "\n".join(f"- [[sources/{i['id']}|{label(i.get('title') or i['url'])}]] — "
-                        f"{'📖 ' if i['verdict'] == 'read' else ''}{i.get('score')}/10"
-                        for i in sorted(cards, key=lambda i: (-(i.get("score") or 0), i["id"])))
-    fm = {"topic": t, "title": res["title"].strip(), "about": res["about"].strip(), "updated": TODAY, "sources": len(cards)}
-    page.write_text(page_with_front(fm, f"# {fm['title']}\n\n{body}\n\n## Источники\n\n{listing}\n"))
-    return fm, out.get("total_cost_usd", 0)
+    body = re.sub(r"^\s*#\s.*\n", "", res["page"].strip() + "\n").strip().split("\n## Источники\n", 1)[0].strip()
+    title = meta.get("title") if meta.get("title") not in (None, "", t) else res["title"].strip()  # names stay stable
+    return {"topic": t, "title": title, "about": res["about"].strip(), "updated": TODAY}, body, out.get("total_cost_usd", 0)
 
 
-def cited(page: Path) -> set[str]:
-    text = page.read_text().split("\n## Источники\n", 1)
-    return {m.group(2) for m in LINK.finditer(text[1])} if len(text) == 2 else set()
+def topic_files() -> dict[str, Path]:
+    """slug → page: topic pages are named by title, the slug is in their frontmatter."""
+    return {fm["topic"]: p for p in (WIKI / "topics").glob("*.md") if (fm := front(p)).get("topic")}
 
 
-def write_entities(cards: list[dict], reg: dict, mentions: dict, paged: set, topics: dict) -> None:
-    pair = {}
+def topic_body(path: Path) -> str:
+    """The synthesis part of a topic page: no frontmatter, no H1, no generated source list."""
+    text = path.read_text().split("\n---\n", 1)[-1].split("\n## Источники\n", 1)[0]
+    return re.sub(r"^\s*#\s.*\n", "", text.strip() + "\n").strip()
+
+
+def cited(path: Path) -> set[str]:
+    text = path.read_text().split("\n## Источники\n", 1)
+    return {m.group(2).strip() for m in LINK.finditer(text[1])} if len(text) == 2 else set()
+
+
+def write_entities(cards: list[dict], reg: dict, mentions: dict, paged: set, names: dict) -> None:
+    """One page per entity with a page: what it is, its topics, where it appears, what it appears with."""
+    pair: dict[tuple, int] = {}
     for i in cards:
         es = sorted({e["slug"] for e in i.get("entities") or [] if e["slug"] in paged})
         for a in es:
@@ -1086,33 +1142,33 @@ def write_entities(cards: list[dict], reg: dict, mentions: dict, paged: set, top
                     pair[(a, b)] = pair.get((a, b), 0) + 1
     folder = WIKI / "entities"
     folder.mkdir(exist_ok=True)
+    keep = {f"{names['entities'][s]}.md" for s in paged}
+    for p in folder.glob("*.md"):  # first, so a rename that only changes case is not deleted after it is written
+        if p.name not in keep:
+            p.unlink()
     for s in paged:
         e, ms = reg[s], mentions[s]
         tcount: dict[str, int] = {}
         for i, _ in ms:
             for t in i.get("topics") or []:
-                if t in topics:
+                if t in names["topics"]:
                     tcount[t] = tcount.get(t, 0) + 1
         near = sorted(((n, b) for (a, b), n in pair.items() if a == s and n >= 2), key=lambda x: (-x[0], x[1]))[:8]
-        tlinks = " · ".join(f"[[topics/{t}|{label(topics[t]['title'])}]]" for t in sorted(tcount, key=lambda t: -tcount[t]))
+        tlinks = " · ".join(f"[[topics/{names['topics'][t]}|{names['topics'][t]}]]" for t in sorted(tcount, key=lambda t: -tcount[t]))
         body = (f"# {e['name']}\n\n{e['about']}\n\n"
                 + (f"**Темы:** {tlinks}\n\n" if tlinks else "")
                 + "## Где встречается\n\n"
-                + "\n".join(f"- [[sources/{i['id']}|{label(i.get('title') or i['url'], 70)}]] — {note}"
+                + "\n".join(f"- [[sources/{stem(i)}|{label(card_title(i) or i['url'], 70)}]] — {note}"
                             for i, note in sorted(ms, key=lambda m: (-(m[0].get("score") or 0), m[0]["id"])))
-                + ("\n\n## Рядом\n\n" + " · ".join(f"[[entities/{b}|{label(reg[b]['name'])}]] ({n})" for n, b in near) if near else "")
+                + ("\n\n## Рядом\n\n" + " · ".join(f"[[entities/{names['entities'][b]}|{names['entities'][b]}]] ({n})" for n, b in near) if near else "")
                 + "\n")
         fm = {"entity": s, "type": e["type"], "aliases": e["aliases"], "sources": len(ms), "updated": TODAY}
-        path = folder / f"{s}.md"
-        text = page_with_front(fm, body)
-        if not path.exists() or path.read_text().split("\n---\n", 1)[-1] != text.split("\n---\n", 1)[-1]:
-            path.write_text(text)
-    for p in folder.glob("*.md"):
-        if p.stem not in paged:
-            p.unlink()
+        path = folder / f"{names['entities'][s]}.md"
+        if not path.exists() or path.read_text().split("\n---\n", 1)[-1] != f"\n{body}":
+            path.write_text(page_with_front(fm, body))
 
 
-def link_cards(cards: list[dict], reg: dict, mentions: dict, paged: set, topics: dict) -> None:
+def link_cards(cards: list[dict], reg: dict, mentions: dict, paged: set, names: dict) -> None:
     """Rewrite each card's `## Связи`: its topics, its entities, and the cards that share the most specific entities."""
     by_entity = {s: [i for i, _ in mentions[s]] for s in paged}
     for it in cards:
@@ -1125,14 +1181,13 @@ def link_cards(cards: list[dict], reg: dict, mentions: dict, paged: set, topics:
                     weight[o["id"]] = weight.get(o["id"], 0) + 1 / len(by_entity[s])
                     shared[o["id"]] = shared.get(o["id"], 0) + 1
         near = sorted((o for o in weight if shared[o] >= 2 and weight[o] >= RELATED_MIN), key=lambda o: (-weight[o], o))[:4]
-        titles = {i["id"]: i.get("title") or i["url"] for i in cards}
         rows = []
-        if ts := [t for t in it.get("topics") or [] if t in topics]:
-            rows.append("Темы: " + ", ".join(f"[[topics/{t}|{label(topics[t]['title'])}]]" for t in ts))
+        if ts := [names["topics"][t] for t in it.get("topics") or [] if t in names["topics"]]:
+            rows.append("Темы: " + ", ".join(f"[[topics/{t}|{t}]]" for t in ts))
         if mine:
-            rows.append("Сущности: " + ", ".join(f"[[entities/{s}|{label(reg[s]['name'])}]]" for s in mine))
+            rows.append("Сущности: " + ", ".join(f"[[entities/{names['entities'][s]}|{names['entities'][s]}]]" for s in mine))
         if near:
-            rows.append("Похожие: " + ", ".join(f"[[sources/{o}|{label(titles[o], 60)}]]" for o in near))
+            rows.append("Похожие: " + ", ".join(f"[[sources/{names['sources'][o]}|{names['sources'][o]}]]" for o in near))
         page = ROOT / it["page"]
         head = page.read_text().rsplit("\n## Связи\n", 1)[0].rstrip()
         text = f"{head}\n\n## Связи\n\n" + ("\n".join(f"- {r}" for r in rows) or "- —") + "\n"
@@ -1140,17 +1195,17 @@ def link_cards(cards: list[dict], reg: dict, mentions: dict, paged: set, topics:
             page.write_text(text)
 
 
-def write_index(cards: list[dict], reg: dict, mentions: dict, paged: set, topics: dict) -> None:
+def write_index(cards: list[dict], reg: dict, mentions: dict, paged: set, topics: dict, names: dict) -> None:
     queue = sum(1 for i in cards if i.get("verdict") == "read")
     out = [f"# Компост — индекс\n\n_{TODAY}: {len(cards)} конспектов, {len(topics)} тем, {len(paged)} сущностей._ "
            f"Очередь «читать целиком»: [[queue|{queue}]].\n\n## Темы\n"]
     for t, m in sorted(topics.items(), key=lambda x: -x[1].get("sources", 0)):
-        out.append(f"- [[topics/{t}|{label(m['title'])}]] — {m.get('about', '')} ({m.get('sources', 0)})")
+        out.append(f"- [[topics/{names['topics'][t]}|{names['topics'][t]}]] — {m.get('about', '')} ({m.get('sources', 0)})")
     out.append("\n## Сущности\n")
     for kind, title in ENTITY_TYPES.items():
         es = sorted((s for s in paged if reg[s]["type"] == kind), key=lambda s: (-len(mentions[s]), s))
         if es:
-            out.append(f"**{title}:** " + " · ".join(f"[[entities/{s}|{label(reg[s]['name'])}]] ({len(mentions[s])})" for s in es) + "\n")
+            out.append(f"**{title}:** " + " · ".join(f"[[entities/{names['entities'][s]}|{names['entities'][s]}]] ({len(mentions[s])})" for s in es) + "\n")
     (WIKI / "index.md").write_text("\n".join(out).rstrip() + "\n")
 
 
@@ -1159,6 +1214,10 @@ def cmd_weave(cat: Catalog, args) -> None:
     cards = live_cards(cat)
     if not cards:
         return print("нет конспектов")
+    renamed = name_cards(cards)
+    if renamed:
+        cat.save()
+        print(f"  переименовано конспектов: {len(renamed)}")
     reg = json.loads(ENTITIES.read_text()) if ENTITIES.exists() else {}
     cost = 0.0
     if todo := [i for i in cards if "entities" not in i]:
@@ -1175,45 +1234,74 @@ def cmd_weave(cat: Catalog, args) -> None:
         for t in i.get("topics") or []:
             by_topic.setdefault(t, []).append(i)
     live = {t: cs for t, cs in by_topic.items() if len(cs) >= TOPIC_MIN}
-    topics = {t: fresh.get(t) or front(WIKI / "topics" / f"{t}.md") or {"title": t, "about": ""} for t in live}
+    files = topic_files()
+    topics = {}
+    for t in live:
+        old = front(files[t]) | {"body": topic_body(files[t])} if t in files else {}
+        topics[t] = old | fresh.get(t, {}) or {"title": t, "about": ""}
     mentions: dict[str, list] = {}
     for i in cards:
         for e in i.get("entities") or []:
             if e["slug"] in reg:
                 mentions.setdefault(e["slug"], []).append((i, e["note"]))
     paged = {s for s, ms in mentions.items() if len(ms) >= ENTITY_MIN and s not in live}  # a topic page covers it
+    to_stem = {i["id"]: stem(i) for i in cards} | {stem(i): stem(i) for i in cards}
+    to_stem |= {old: new for old, new in renamed.items() if new in to_stem}
 
     def stale(t: str) -> bool:
-        page = WIKI / "topics" / f"{t}.md"
-        return (args.all or args.regroup or not page.exists() or any(not i.get("woven") for i in live[t])
-                or cited(page) != {i["id"] for i in live[t]})
+        return (args.all or args.regroup or t not in files or any(not i.get("woven") for i in live[t])
+                or {to_stem.get(x) for x in cited(files[t])} != {stem(i) for i in live[t]})
     dirty = [t for t in live if stale(t)]
     if dirty:
         print(f"  страницы тем: {len(dirty)}")
 
     def one(t: str):
         try:
-            fm, c = write_topic(t, topics[t], live[t], reg, paged, topics, args.model)
-            print(f"  ✓ {t:<32} {fm['sources']} конспектов  ${c:.3f}")
-            return t, fm, c
+            fm, body, c = write_topic(t, topics[t], live[t], reg, paged, topics, args.model)
+            print(f"  ✓ {t:<32} {len(live[t])} конспектов  ${c:.3f}")
+            return t, fm, body, c
         except Exception as e:  # noqa: BLE001 - the page stays stale, the next run retries
             print(f"  ✗ {t:<32} {e}")
-            return t, None, 0
+            return t, None, None, 0
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for t, fm, c in pool.map(one, dirty):
+        for t, fm, body, c in pool.map(one, dirty):
             cost += c
             if fm:
-                topics[t] = fm
+                topics[t] = fm | {"body": body}
                 for i in live[t]:
                     i["woven"] = TODAY
+
+    # file names: titles for topics, names for entities; every link is resolved from ids and slugs to them
+    taken: set[str] = set()
+    names = {"sources": {i["id"]: stem(i) for i in cards},
+             "topics": {t: unique_name(topics[t].get("title") or t, t, taken) for t in sorted(live)},
+             "entities": {}}
+    taken = set()
+    names["entities"] = {s: unique_name(reg[s]["name"], s, taken) for s in sorted(paged)}
+    resolve = {"sources": to_stem,
+               "topics": {k: v for t, v in names["topics"].items() for k in (t, v)},
+               "entities": {k: v for s, v in names["entities"].items() for k in (s, v)}}
     for t in live:
-        topics[t].setdefault("sources", len(live[t]))
-    for p in (WIKI / "topics").glob("*.md"):
-        if p.stem not in live and front(p).get("topic"):  # a page compost wrote for a topic that is gone
+        m = topics[t]
+        m["sources"] = len(live[t])
+        listing = "\n".join(f"- [[sources/{stem(i)}|{label(card_title(i) or i['url'])}]] — "
+                            f"{'📖 ' if i['verdict'] == 'read' else ''}{i.get('score')}/10"
+                            for i in sorted(live[t], key=lambda i: (-(i.get("score") or 0), i["id"])))
+        fm = {"topic": t, "title": m.get("title") or t, "about": m.get("about", ""), "updated": m.get("updated") or TODAY,
+              "sources": len(live[t])}
+        text = page_with_front(fm, f"# {fm['title']}\n\n{fix_links(m.get('body') or '', resolve)}\n\n## Источники\n\n{listing}\n")
+        path = WIKI / "topics" / f"{names['topics'][t]}.md"
+        if t in files and files[t] != path:
+            files[t].unlink()
+        if not path.exists() or path.read_text() != text:
+            path.write_text(text)
+    for t, p in topic_files().items():  # a page compost wrote for a topic that is gone
+        if t not in live:
             p.unlink()
-    write_entities(cards, reg, mentions, paged, topics)
-    link_cards(cards, reg, mentions, paged, topics)
-    write_index(cards, reg, mentions, paged, topics)
+    write_entities(cards, reg, mentions, paged, names)
+    link_cards(cards, reg, mentions, paged, names)
+    write_index(cards, reg, mentions, paged, topics, names)
+    cmd_queue(cat, args)
     cat.save()
     small = sorted(t for t, cs in by_topic.items() if len(cs) < TOPIC_MIN)
     with (WIKI / "log.md").open("a") as f:
@@ -1258,10 +1346,10 @@ def cmd_archive(cat: Catalog, args) -> None:
     """Lint decided the item is stale: move its source page out of the live wiki."""
     for iid in args.ids:
         it = cat.items[iid]
-        page = WIKI / "sources" / f"{iid}.md"
-        if page.exists():
+        page = ROOT / it["page"] if it.get("page") else None
+        if page and page.exists():
             page.rename(WIKI / "_archive" / page.name)
-        it.update(status="archived", archived=TODAY, page=f"wiki/_archive/{iid}.md" if it.get("page") else None)
+        it.update(status="archived", archived=TODAY, page=f"wiki/_archive/{page.name}" if page else None)
     cat.save()
     cmd_queue(cat, args)
 
@@ -1284,7 +1372,7 @@ def cmd_queue(cat: Catalog, args) -> None:
              f"_Сгенерировано `compost queue`, {TODAY}. {len(items)} шт., "
              f"~{sum(est_minutes(i) for i in items) // 60} ч._", ""]
     for i in items:
-        page = f"[[sources/{i['id']}|конспект]] · " if i["status"] == "ingested" else ""
+        page = f"[[sources/{stem(i)}|конспект]] · " if i["status"] == "ingested" and i.get("page") else ""
         lines.append(f"- [ ] **{i.get('score')}** · {i['type']} · {est_minutes(i)} мин · {page}[{md_text((i.get('title') or i['url'])[:90])}]({i['url']})")
     (WIKI / "queue.md").write_text("\n".join(lines) + "\n")
     print(f"wiki/queue.md: {len(items)}")
