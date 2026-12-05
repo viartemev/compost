@@ -44,19 +44,16 @@ what counts as junk. Its last section, **Калибровка**, holds examples 
 because X; I want 8 because Y"). Models follow these over the general rubric, so every correction makes the next
 verdicts closer. `compost profile` re-runs the interview and asks you to judge a sample of already triaged links.
 
-## Bulk import without losing calibration
+## Bulk import
 
-Hundreds of old tabs are a different mix than links you send one by one, and a profile learns only from your
-corrections. So a bulk import is triaged (cheap) but not summarised until the profile agrees with you:
+Hundreds of old tabs are a different mix than links you send one by one, so a bulk import is triaged (cheap) but not
+summarised until an agent (Claude Code, Codex) working in the base has checked the verdicts. Drop the export into
+`inbox/` and ask the agent; the steps are in the base's `AGENTS.md`: `compost pipeline` (capture + triage, ≈ $0.001
+per link), check failures and verdicts against the profile, ask you about a short list of borderline links,
+`compost calibrate` + `compost triage --again`, then `compost summarize` and `compost weave`.
 
-1. Drop the export into `inbox/`, run `compost pipeline` (capture + triage, ≈ $0.001 per link).
-2. In Telegram, `/review` asks the most informative questions first: whole topics ("mine / only the best / not mine"),
-   then items on the decision boundary (scores 4–6, read candidates, popular repos sent to drop), then a random
-   control sample of 20. Reply to any question to say why: that is the strongest signal.
-3. `/calibrate` folds the answers into `profile.md` (`compost calibrate`, Sonnet) and re-triages. Repeat.
-4. When you agree with ≥ 90% of the control sample, the bot offers to write the cards for everything kept.
-
-Every manual verdict (review or card buttons) is stored in `feedback.jsonl` in the base and is never re-triaged.
+Every manual verdict (👍/👎 under a card, or your answer to the agent) is stored in `feedback.jsonl` in the base and is
+never re-triaged.
 Dropped links stay in the catalog, so a later profile can bring them back.
 
 ## Pipeline
@@ -80,7 +77,8 @@ link, a card $0.01–0.2.
 
 Config in `~/.config/compost/bot.env` (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_OWNER_ID`), never in a repo. `compost-bot` runs
 long polling; `compost-bot install` installs a launchd agent for the current base. Send links → cards with verdict
-and summary; reply to a card to discuss the source; plain text is a question to the whole base; `/find`, `/queue`.
+and summary; 👍 keeps a source (writes its card if missing), 👎 drops it, both are feedback for calibration. Reply
+to a card to discuss the source; plain text is a question to the whole base; `/find` is keyword search.
 
 ## Wiki
 

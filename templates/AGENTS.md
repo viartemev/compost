@@ -26,7 +26,7 @@ the prompts `prompts/triage.md`, `prompts/summarize.md`); it works on the base i
 | `wiki/_archive/` | stale source cards | `compost archive` |
 | `profile.md` | reader's interests and calibration examples; triage and summarize read it | human, agent (calibrate) |
 | `skip-hosts.txt` | hosts never captured (e.g. corporate) | human |
-| `feedback.jsonl` | the reader's corrections (review, card buttons); `compost calibrate` folds them into the profile | `compost feedback` |
+| `feedback.jsonl` | the reader's corrections (👍/👎 in the bot, answers to the agent); `compost calibrate` folds them into the profile | `compost feedback` |
 | `AGENTS.md` | these instructions, refreshed by `compost init` | the tool |
 
 Item types: `article`, `github`, `youtube`, `x`. Statuses: `new → captured | failed | skipped → triaged → ingested → archived`
@@ -61,9 +61,10 @@ compost sync                 # commit the base, pull --rebase, push (one writing
 
 `compost-bot` long-polls Telegram, serves only `TELEGRAM_OWNER_ID`, writes each message's links to `inbox/tg-*.txt`,
 and after 30 s of quiet runs intake → capture → triage → summarize and replies with a card (verdict + конспект) per
-link; inline buttons call `compost set`. A reply to a card starts a conversation about that source (full raw text in
-context, `claude --resume` for follow-ups); plain text without links is a question to the whole wiki; `/find` is keyword
-search. Config: `~/.config/compost/bot.env` (never in the repo). `compost-bot install` sets up a launchd agent;
+link; 👍 under a card keeps it and writes its card, 👎 drops it (both via `compost feedback`). A reply to a
+card starts a conversation about that source (full raw text in context, `claude --resume` for follow-ups); plain
+text without links is a question to the whole wiki; `/find` is keyword search.
+Config: `~/.config/compost/bot.env` (never in the repo). `compost-bot install` sets up a launchd agent;
 log: `~/Library/Logs/compost-bot.log`. The bot does not ingest: wiki pages are written by an agent (below).
 
 ## Weave (scripted): the layer across cards
@@ -129,9 +130,24 @@ Format: the tool's `prompts/weave.md`; frontmatter `topic`, `title`, `about`, `u
 
 ## Calibrate
 
-After a bulk import the bot's `/review` collects corrections into `feedback.jsonl`; `/calibrate` runs `compost calibrate`
-(Sonnet rewrites `profile.md` per the tool's `prompts/calibrate.md`) and `compost triage --again`. Cards are written only
-after the control sample agrees ≥ 90%. Review the profile diff in the base's git after each calibration.
+The reader's corrections land in `feedback.jsonl` (👍/👎 under bot cards, `compost feedback`). `compost calibrate`
+(Sonnet rewrites `profile.md` per the tool's `prompts/calibrate.md`) folds the new ones in; then run
+`compost triage --again`. Review the profile diff in the base's git after each calibration.
+
+### Bulk import (agent)
+
+The bot only handles links sent one by one. A bulk import (an export dropped into `inbox/`) is checked by the agent
+before any card is written:
+
+1. `compost pipeline` (intake, capture, triage; ≈ $0.001 per link), then `compost status`.
+2. Check what the code and the model got wrong: failed or empty captures, product pages not mapped to their repo,
+   popular repos sent to `drop`, verdicts that contradict «Калибровка» in the profile. Fix the extractor or the
+   profile and re-run; never edit the catalog.
+3. Taste is the reader's, not the agent's. Show the reader the borderline links (scores 4–6, popular repos in `drop`),
+   at most 20, one line each: title, gist, the model's verdict and reason. Record each answer with
+   `compost feedback item <id> <read|summary|drop>` and the reader's words with `compost feedback why <id> <text>`;
+   then `compost calibrate` and `compost triage --again`.
+4. `compost summarize`, then `compost weave`. Report counts and cost.
 
 ### By hand (agent): when the reader disputes a score in a conversation
 
