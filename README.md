@@ -66,6 +66,7 @@ compost intake               # inbox/* → catalog (normalise, dedupe, skip host
 compost capture              # fetch content → raw/
 compost triage               # claude -p (haiku): verdict, score, topics
 compost summarize            # claude -p (sonnet): source cards → wiki/sources/, final verdict on the full text
+compost weave [--regroup]    # entities, topic pages, card links, index (sonnet)
 compost pipeline             # intake + capture + triage until nothing new
 compost status | queue | report | set <id> <verdict>
 compost feedback item <id> <verdict|ok> | topic <slug> <mine|best|not-mine|ok> | why <target> <text>
@@ -81,10 +82,12 @@ Config in `~/.config/compost/bot.env` (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_OWNER_ID`
 long polling; `compost-bot install` installs a launchd agent for the current base. Send links → cards with verdict
 and summary; reply to a card to discuss the source; plain text is a question to the whole base; `/find`, `/queue`.
 
-## Wiki weaving
+## Wiki
 
-Topic pages (`wiki/topics/`) are written by an agent in the base folder following the base's `AGENTS.md`
-(`compost pending`, then `compost done`).
+`compost weave` builds the layer across the cards: entities (concepts, tools, models, companies, people met in
+two or more cards), a synthesis page per topic, links between cards, and the index. The model reads and writes
+prose; merging names, every link and every list are code, so links point to pages that exist. `--regroup`
+re-cuts the topics of the whole base. Open `wiki/` of the base as an Obsidian vault.
 
 ## License
 

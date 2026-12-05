@@ -637,9 +637,16 @@ def review_after(it: dict, shelf: str) -> str | None:
 
 def known_topics(cat: Catalog) -> list[str]:
     t = {p.stem for p in (WIKI / "topics").glob("*.md")}
-    for i in cat.items.values():
-        t.update(i.get("topics") or [])
+    for i in cat.items.values():  # dropped items keep stale slugs: not a reason to reuse them
+        if i["status"] in ("triaged", "ingested") and i.get("verdict") in ("read", "summary"):
+            t.update(i.get("topics") or [])
     return sorted(t)
+
+
+def topics_brief(cat: Catalog) -> str:
+    """Known topic slugs for triage, with the one-line scope of those that have a page."""
+    rows = [(t, front(WIKI / "topics" / f"{t}.md").get("about")) for t in known_topics(cat)]
+    return "\n".join(f"- {t}" + (f" — {a}" if a else "") for t, a in rows) or "—"
 
 
 def refresh_card_meta(it: dict) -> None:
@@ -705,7 +712,7 @@ def cmd_triage(cat: Catalog, args) -> None:
             "chars": i.get("chars"), "excerpt": _excerpt(i),
         } | ({"links": raw_meta(i).get("outlinks", [])[:40]} if i["type"] == "article" else {}) for i in batch]
         prompt = (f"{rubric}\n\n# Профиль читателя\n\n{profile}\n\n# Сегодня\n\n{TODAY}\n\n"
-                  f"# Уже существующие темы (переиспользуй, если подходят)\n\n{', '.join(known_topics(cat)) or '—'}\n\n"
+                  f"# Уже существующие темы (переиспользуй, если подходят)\n\n{topics_brief(cat)}\n\n"
                   f"# Элементы ({len(pack)})\n\n```json\n{json.dumps(pack, ensure_ascii=False, indent=1)}\n```")
         res = claude_p(prompt, args.model, "Ты сортируешь отложенные ссылки читателя по рубрике.", schema=TRIAGE_SCHEMA)
         verdicts = (res.get("structured_output") or json.loads(res["result"]))["items"]
@@ -870,19 +877,350 @@ def cmd_summarize(cat: Catalog, args) -> None:
     cmd_queue(cat, args)
 
 
-def cmd_pending(cat: Catalog, args) -> None:
-    """Source cards not yet woven into topic pages (for the agent), best first."""
-    todo = sorted((i for i in cat.where(status="ingested") if not i.get("woven")), key=lambda i: (-i.get("score", 0), i["id"]))
-    for i in todo[: args.n]:
-        print(f"{i['id']}\t{i['verdict']}\t{i.get('score')}\t{','.join(i.get('topics') or [])}\t{i['page']}\t{i['raw']}")
-    print(f"# всего не вплетено в темы: {len(todo)}", file=sys.stderr)
+# ---------------------------------------------------------------- weave: entities, topic pages, links, index
+# Cards are written by `summarize`; `weave` builds the layer across them. The model only reads and writes prose;
+# merging names, every link and every list are code, so links point to pages that exist.
+
+ENTITIES = ROOT / "entities.json"  # slug -> {name, type, aliases, about}; written only by compost
+ENTITY_TYPES = {"concept": "Понятия", "tool": "Инструменты и продукты", "model": "Модели",
+                "org": "Компании и команды", "person": "Люди"}
+ENTITY_MIN = 2  # an entity gets a page once this many live cards say something about it
+TOPIC_MIN = 2  # a topic gets a page once it has this many live cards
+RELATED_MIN = 0.25  # cards are related when they share specific entities, not two hubs like Claude Code and MCP
+ENTITY_BATCH = 12  # cards per extraction call; batches run in sequence so each one sees the entities found before it
+LINK = re.compile(r"\[\[(sources|entities|topics)/([^\]|#]+)([|#][^\]]*)?\]\]")
+ENTITY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "cards": {"type": "array", "items": {"type": "object", "properties": {
+            "id": {"type": "string"},
+            "entities": {"type": "array", "items": {"type": "object", "properties": {
+                "slug": {"type": "string"}, "note": {"type": "string"}}, "required": ["slug", "note"]}},
+        }, "required": ["id", "entities"]}},
+        "new": {"type": "array", "items": {"type": "object", "properties": {
+            "slug": {"type": "string"}, "name": {"type": "string"}, "type": {"type": "string", "enum": list(ENTITY_TYPES)},
+            "aliases": {"type": "array", "items": {"type": "string"}}, "about": {"type": "string"},
+        }, "required": ["slug", "name", "type", "aliases", "about"]}},
+    },
+    "required": ["cards", "new"],
+}
+REGROUP_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "topics": {"type": "array", "items": {"type": "object", "properties": {
+            "slug": {"type": "string"}, "title": {"type": "string"}, "about": {"type": "string"}},
+            "required": ["slug", "title", "about"]}},
+        "assign": {"type": "array", "items": {"type": "object", "properties": {
+            "id": {"type": "string"}, "topics": {"type": "array", "items": {"type": "string"}}},
+            "required": ["id", "topics"]}},
+    },
+    "required": ["topics", "assign"],
+}
+TOPIC_SCHEMA = {
+    "type": "object",
+    "properties": {"title": {"type": "string"}, "about": {"type": "string"}, "page": {"type": "string"}},
+    "required": ["title", "about", "page"],
+}
 
 
-def cmd_done(cat: Catalog, args) -> None:
-    """The agent has woven these cards into topic pages."""
-    for iid in args.ids:
-        cat.items[iid]["woven"] = TODAY
+def live_cards(cat: Catalog) -> list[dict]:
+    return [i for i in cat.items.values() if i["status"] == "ingested" and i.get("page") and (ROOT / i["page"]).exists()]
+
+
+def card_text(it: dict) -> str:
+    """A card without frontmatter and without its generated links: what the weave prompts read."""
+    text = (ROOT / it["page"]).read_text().split("\n---\n", 1)[-1]
+    return text.rsplit("\n## Связи\n", 1)[0].strip()
+
+
+def front(path: Path) -> dict:
+    """Frontmatter of a page compost wrote: `key: <json>` lines."""
+    if not path.exists():
+        return {}
+    head = path.read_text().split("\n---\n", 1)[0].removeprefix("---\n")
+    out = {}
+    for line in head.splitlines():
+        k, _, v = line.partition(": ")
+        try:
+            out[k] = json.loads(v)
+        except json.JSONDecodeError:
+            out[k] = v
+    return out
+
+
+def page_with_front(fm: dict, body: str) -> str:
+    return "---\n" + "\n".join(f"{k}: {json.dumps(v, ensure_ascii=False)}" for k, v in fm.items()) + "\n---\n\n" + body
+
+
+def label(s: str, n: int = 90) -> str:
+    """Text that is safe inside [[link|label]]."""
+    s = re.sub(r"\s+", " ", s or "").replace("|", "·").replace("[", "(").replace("]", ")").strip()
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+def fix_links(text: str, valid: dict[str, set]) -> str:
+    """Unlink [[kind/slug]] that does not point to a live page: keep its label as plain text."""
+    def sub(m: re.Match) -> str:
+        kind, target, tail = m.group(1), m.group(2).strip(), m.group(3) or ""
+        if target in valid[kind]:
+            return m.group(0)
+        return tail[1:] if tail.startswith("|") else target
+    return LINK.sub(sub, text)
+
+
+def _key(s: str) -> str:
+    return re.sub(r"[^a-zа-яё0-9]+", "", s.lower())
+
+
+def extract_entities(cat: Catalog, todo: list[dict], reg: dict, model: str) -> float:
+    rubric = (TOOL / "prompts" / "entities.md").read_text()
+    cost = 0.0
+    for n in range(0, len(todo), ENTITY_BATCH):
+        batch = todo[n:n + ENTITY_BATCH]
+        known = "\n".join(f"- {s} | {e['name']} | {e['type']}" + (f" | {', '.join(e['aliases'])}" if e["aliases"] else "")
+                          for s, e in sorted(reg.items())) or "—"
+        prompt = (f"{rubric}\n\n# Реестр сущностей (slug | название | тип | другие названия)\n\n{known}\n\n"
+                  "# Конспекты\n\n" + "\n\n".join(f"## id: {i['id']}\n\n{card_text(i)}" for i in batch))
+        try:
+            out = claude_p(prompt, model, "Ты ведёшь реестр сущностей личной базы знаний.", schema=ENTITY_SCHEMA)
+        except Exception as e:  # noqa: BLE001 - these cards stay without entities, the next run retries
+            print(f"  ✗ сущности, пачка {n // ENTITY_BATCH + 1}: {e}")
+            continue
+        cost += out.get("total_cost_usd", 0)
+        res = out["structured_output"]
+        names = {_key(x): s for s, e in reg.items() for x in (s, e["name"], *e["aliases"])}
+        remap, added = {}, 0
+        for e in res["new"]:
+            s = slug(e["slug"])
+            same = next((names[k] for k in map(_key, (s, e["name"], *e["aliases"])) if k in names), None)
+            if same:  # the model re-invented a known entity under another spelling
+                remap[s] = same
+                continue
+            if not s:
+                continue
+            reg[s] = {"name": e["name"].strip(), "type": e["type"], "about": e["about"].strip(),
+                      "aliases": sorted({a.strip() for a in e["aliases"] if a.strip() and _key(a) != _key(e["name"])})}
+            names.update({_key(x): s for x in (s, e["name"], *e["aliases"])})
+            added += 1
+        ids = {i["id"] for i in batch}
+        for c in res["cards"]:
+            if c["id"] not in ids:
+                continue
+            ents, seen = [], set()
+            for e in c["entities"]:
+                s = slug(e["slug"])
+                s = remap.get(s) or (s if s in reg else names.get(_key(s)))
+                if s and s not in seen:
+                    seen.add(s)
+                    ents.append({"slug": s, "note": e["note"].strip()})
+            cat.items[c["id"]]["entities"] = ents
+        ENTITIES.write_text(json.dumps(reg, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+        cat.save()
+        print(f"  сущности: пачка {n // ENTITY_BATCH + 1}/{-(-len(todo) // ENTITY_BATCH)}, +{added} новых, "
+              f"${out.get('total_cost_usd', 0):.3f}")
+    return cost
+
+
+def regroup(cat: Catalog, cards: list[dict], model: str) -> tuple[dict, float]:
+    """Re-cut the topics of the whole base (Sonnet, one call) and re-assign every card."""
+    lines = []
+    for i in cards:
+        tldr = re.search(r"\*\*TL;DR:\*\*\s*(.+)", card_text(i))
+        lines.append(f"- {i['id']} | {label(i.get('title') or '', 120)} | {','.join(i.get('topics') or [])} | "
+                     f"{(tldr.group(1) if tldr else '')[:300]}")
+    prompt = ((TOOL / "prompts" / "regroup.md").read_text() + f"\n\n# Профиль читателя\n\n{(ROOT / 'profile.md').read_text()}"
+              f"\n\n# Конспекты ({len(cards)})\n\n" + "\n".join(lines))
+    out = claude_p(prompt, model, "Ты проектируешь структуру личной базы знаний.", schema=REGROUP_SCHEMA)
+    res = out["structured_output"]
+    topics = {slug(t["slug"]): {"title": t["title"].strip(), "about": t["about"].strip()} for t in res["topics"]}
+    moved, ids = 0, {i["id"] for i in cards}
+    for a in res["assign"]:
+        it = cat.items.get(a["id"])
+        ts = list(dict.fromkeys(s for s in map(slug, a["topics"]) if s in topics))[:2]
+        if it and it["id"] in ids and ts:
+            moved += ts != it.get("topics")
+            it["topics"] = ts
+            refresh_card_meta(it)
+    print(f"  темы: {len(topics)}, перенесено конспектов: {moved}, ${out.get('total_cost_usd', 0):.3f}")
+    return topics, out.get("total_cost_usd", 0)
+
+
+def write_topic(t: str, meta: dict, cards: list[dict], reg: dict, paged: set, topics: dict, model: str) -> tuple[dict, float]:
+    page = WIKI / "topics" / f"{t}.md"
+    current = page.read_text().split("\n---\n", 1)[-1].split("\n## Источники\n", 1)[0].strip() if page.exists() else ""
+    ents = sorted({e["slug"] for i in cards for e in i.get("entities") or [] if e["slug"] in paged})
+    prompt = ((TOOL / "prompts" / "weave.md").read_text()
+              + f"\n\n# Тема\n\nslug: {t}\nназвание: {meta.get('title') or t}\nчто входит: {meta.get('about') or '—'}\n"
+              + (f"\n# Текущая версия страницы\n\n{current}\n" if current else "")
+              + "\n# Сущности (можно ссылаться)\n\n"
+              + ("\n".join(f"- [[entities/{s}|{label(reg[s]['name'])}]] — {reg[s]['about']}" for s in ents) or "—")
+              + "\n\n# Другие темы (можно ссылаться)\n\n"
+              + ("\n".join(f"- [[topics/{s}|{label(m['title'])}]] — {m.get('about', '')}" for s, m in topics.items() if s != t) or "—")
+              + f"\n\n# Конспекты темы ({len(cards)})\n\n"
+              + "\n\n".join(f"## [[sources/{i['id']}]] · {i['verdict']} {i.get('score')}/10\n\n{card_text(i)}" for i in cards))
+    out = claude_p(prompt, model, "Ты пишешь обзорные страницы тем личной базы знаний.", schema=TOPIC_SCHEMA)
+    res = out["structured_output"]
+    valid = {"sources": {i["id"] for i in cards}, "entities": paged, "topics": set(topics)}
+    body = re.sub(r"^\s*#\s.*\n", "", res["page"].strip() + "\n").strip()
+    body = fix_links(body.split("\n## Источники\n", 1)[0].strip(), valid)
+    listing = "\n".join(f"- [[sources/{i['id']}|{label(i.get('title') or i['url'])}]] — "
+                        f"{'📖 ' if i['verdict'] == 'read' else ''}{i.get('score')}/10"
+                        for i in sorted(cards, key=lambda i: (-(i.get("score") or 0), i["id"])))
+    fm = {"topic": t, "title": res["title"].strip(), "about": res["about"].strip(), "updated": TODAY, "sources": len(cards)}
+    page.write_text(page_with_front(fm, f"# {fm['title']}\n\n{body}\n\n## Источники\n\n{listing}\n"))
+    return fm, out.get("total_cost_usd", 0)
+
+
+def cited(page: Path) -> set[str]:
+    text = page.read_text().split("\n## Источники\n", 1)
+    return {m.group(2) for m in LINK.finditer(text[1])} if len(text) == 2 else set()
+
+
+def write_entities(cards: list[dict], reg: dict, mentions: dict, paged: set, topics: dict) -> None:
+    pair = {}
+    for i in cards:
+        es = sorted({e["slug"] for e in i.get("entities") or [] if e["slug"] in paged})
+        for a in es:
+            for b in es:
+                if a != b:
+                    pair[(a, b)] = pair.get((a, b), 0) + 1
+    folder = WIKI / "entities"
+    folder.mkdir(exist_ok=True)
+    for s in paged:
+        e, ms = reg[s], mentions[s]
+        tcount: dict[str, int] = {}
+        for i, _ in ms:
+            for t in i.get("topics") or []:
+                if t in topics:
+                    tcount[t] = tcount.get(t, 0) + 1
+        near = sorted(((n, b) for (a, b), n in pair.items() if a == s and n >= 2), key=lambda x: (-x[0], x[1]))[:8]
+        tlinks = " · ".join(f"[[topics/{t}|{label(topics[t]['title'])}]]" for t in sorted(tcount, key=lambda t: -tcount[t]))
+        body = (f"# {e['name']}\n\n{e['about']}\n\n"
+                + (f"**Темы:** {tlinks}\n\n" if tlinks else "")
+                + "## Где встречается\n\n"
+                + "\n".join(f"- [[sources/{i['id']}|{label(i.get('title') or i['url'], 70)}]] — {note}"
+                            for i, note in sorted(ms, key=lambda m: (-(m[0].get("score") or 0), m[0]["id"])))
+                + ("\n\n## Рядом\n\n" + " · ".join(f"[[entities/{b}|{label(reg[b]['name'])}]] ({n})" for n, b in near) if near else "")
+                + "\n")
+        fm = {"entity": s, "type": e["type"], "aliases": e["aliases"], "sources": len(ms), "updated": TODAY}
+        path = folder / f"{s}.md"
+        text = page_with_front(fm, body)
+        if not path.exists() or path.read_text().split("\n---\n", 1)[-1] != text.split("\n---\n", 1)[-1]:
+            path.write_text(text)
+    for p in folder.glob("*.md"):
+        if p.stem not in paged:
+            p.unlink()
+
+
+def link_cards(cards: list[dict], reg: dict, mentions: dict, paged: set, topics: dict) -> None:
+    """Rewrite each card's `## Связи`: its topics, its entities, and the cards that share the most specific entities."""
+    by_entity = {s: [i for i, _ in mentions[s]] for s in paged}
+    for it in cards:
+        mine = [e["slug"] for e in it.get("entities") or [] if e["slug"] in paged]
+        weight: dict[str, float] = {}
+        shared: dict[str, int] = {}
+        for s in mine:
+            for o in by_entity[s]:
+                if o is not it:
+                    weight[o["id"]] = weight.get(o["id"], 0) + 1 / len(by_entity[s])
+                    shared[o["id"]] = shared.get(o["id"], 0) + 1
+        near = sorted((o for o in weight if shared[o] >= 2 and weight[o] >= RELATED_MIN), key=lambda o: (-weight[o], o))[:4]
+        titles = {i["id"]: i.get("title") or i["url"] for i in cards}
+        rows = []
+        if ts := [t for t in it.get("topics") or [] if t in topics]:
+            rows.append("Темы: " + ", ".join(f"[[topics/{t}|{label(topics[t]['title'])}]]" for t in ts))
+        if mine:
+            rows.append("Сущности: " + ", ".join(f"[[entities/{s}|{label(reg[s]['name'])}]]" for s in mine))
+        if near:
+            rows.append("Похожие: " + ", ".join(f"[[sources/{o}|{label(titles[o], 60)}]]" for o in near))
+        page = ROOT / it["page"]
+        head = page.read_text().rsplit("\n## Связи\n", 1)[0].rstrip()
+        text = f"{head}\n\n## Связи\n\n" + ("\n".join(f"- {r}" for r in rows) or "- —") + "\n"
+        if text != page.read_text():
+            page.write_text(text)
+
+
+def write_index(cards: list[dict], reg: dict, mentions: dict, paged: set, topics: dict) -> None:
+    queue = sum(1 for i in cards if i.get("verdict") == "read")
+    out = [f"# Компост — индекс\n\n_{TODAY}: {len(cards)} конспектов, {len(topics)} тем, {len(paged)} сущностей._ "
+           f"Очередь «читать целиком»: [[queue|{queue}]].\n\n## Темы\n"]
+    for t, m in sorted(topics.items(), key=lambda x: -x[1].get("sources", 0)):
+        out.append(f"- [[topics/{t}|{label(m['title'])}]] — {m.get('about', '')} ({m.get('sources', 0)})")
+    out.append("\n## Сущности\n")
+    for kind, title in ENTITY_TYPES.items():
+        es = sorted((s for s in paged if reg[s]["type"] == kind), key=lambda s: (-len(mentions[s]), s))
+        if es:
+            out.append(f"**{title}:** " + " · ".join(f"[[entities/{s}|{label(reg[s]['name'])}]] ({len(mentions[s])})" for s in es) + "\n")
+    (WIKI / "index.md").write_text("\n".join(out).rstrip() + "\n")
+
+
+def cmd_weave(cat: Catalog, args) -> None:
+    """Build the wiki across the cards: entities (registry + pages), topic pages, links in cards, index, log."""
+    cards = live_cards(cat)
+    if not cards:
+        return print("нет конспектов")
+    reg = json.loads(ENTITIES.read_text()) if ENTITIES.exists() else {}
+    cost = 0.0
+    if todo := [i for i in cards if "entities" not in i]:
+        print(f"weave: сущности для {len(todo)} конспектов, модель {args.model}")
+        cost += extract_entities(cat, todo, reg, args.model)
+    (WIKI / "topics").mkdir(exist_ok=True)
+    fresh = {}
+    if args.regroup:
+        fresh, c = regroup(cat, cards, args.model)
+        cost += c
+        cat.save()
+    by_topic: dict[str, list[dict]] = {}
+    for i in cards:
+        for t in i.get("topics") or []:
+            by_topic.setdefault(t, []).append(i)
+    live = {t: cs for t, cs in by_topic.items() if len(cs) >= TOPIC_MIN}
+    topics = {t: fresh.get(t) or front(WIKI / "topics" / f"{t}.md") or {"title": t, "about": ""} for t in live}
+    mentions: dict[str, list] = {}
+    for i in cards:
+        for e in i.get("entities") or []:
+            if e["slug"] in reg:
+                mentions.setdefault(e["slug"], []).append((i, e["note"]))
+    paged = {s for s, ms in mentions.items() if len(ms) >= ENTITY_MIN and s not in live}  # a topic page covers it
+
+    def stale(t: str) -> bool:
+        page = WIKI / "topics" / f"{t}.md"
+        return (args.all or args.regroup or not page.exists() or any(not i.get("woven") for i in live[t])
+                or cited(page) != {i["id"] for i in live[t]})
+    dirty = [t for t in live if stale(t)]
+    if dirty:
+        print(f"  страницы тем: {len(dirty)}")
+
+    def one(t: str):
+        try:
+            fm, c = write_topic(t, topics[t], live[t], reg, paged, topics, args.model)
+            print(f"  ✓ {t:<32} {fm['sources']} конспектов  ${c:.3f}")
+            return t, fm, c
+        except Exception as e:  # noqa: BLE001 - the page stays stale, the next run retries
+            print(f"  ✗ {t:<32} {e}")
+            return t, None, 0
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for t, fm, c in pool.map(one, dirty):
+            cost += c
+            if fm:
+                topics[t] = fm
+                for i in live[t]:
+                    i["woven"] = TODAY
+    for t in live:
+        topics[t].setdefault("sources", len(live[t]))
+    for p in (WIKI / "topics").glob("*.md"):
+        if p.stem not in live and front(p).get("topic"):  # a page compost wrote for a topic that is gone
+            p.unlink()
+    write_entities(cards, reg, mentions, paged, topics)
+    link_cards(cards, reg, mentions, paged, topics)
+    write_index(cards, reg, mentions, paged, topics)
     cat.save()
+    small = sorted(t for t, cs in by_topic.items() if len(cs) < TOPIC_MIN)
+    with (WIKI / "log.md").open("a") as f:
+        f.write(f"\n## [{TODAY}] weave | {len(cards)} конспектов, {len(live)} тем (переписано {len(dirty)}), "
+                f"{len(paged)} сущностей\n")
+    print(f"готово: {len(live)} тем, {len(paged)} сущностей со страницей из {len(reg)}, ${cost:.2f}"
+          + (f"\n  темы с одним конспектом (без страницы): {', '.join(small)}" if small else ""))
 
 
 # ---------------------------------------------------------------- lint helpers
@@ -1007,7 +1345,7 @@ def cmd_import_safari(cat: Catalog, args) -> None:
     print(f"{out.relative_to(ROOT)}: {len(rows)} вкладок")
 
 
-READ_ONLY = {"status", "pending", "due", "report"}
+READ_ONLY = {"status", "due", "report"}
 
 
 # ---------------------------------------------------------------- feedback and calibration
@@ -1121,7 +1459,7 @@ def cmd_calibrate(cat: Catalog, args) -> None:
 def cmd_init(args) -> None:
     """Create or upgrade a base. AGENTS.md belongs to the tool and is refreshed; the reader's files are left alone."""
     base = Path(args.dir).expanduser().resolve() if args.dir else ROOT
-    for d in ("inbox", "raw", "wiki/sources", "wiki/topics", "wiki/_archive", "reports"):
+    for d in ("inbox", "raw", "wiki/sources", "wiki/topics", "wiki/entities", "wiki/_archive", "reports"):
         (base / d).mkdir(parents=True, exist_ok=True)
     tpl = TOOL / "templates"
     agents = base / "AGENTS.md"
@@ -1206,10 +1544,10 @@ def main() -> None:
     p.add_argument("ids", nargs="*", help="only these (default: all triaged read/summary)")
     p.add_argument("--model", default="sonnet")
     p.add_argument("--force", action="store_true", help="rewrite existing cards too (prompt changes)")
-    p = sub.add_parser("pending", help="source cards not yet woven into topics (for the agent)")
-    p.add_argument("-n", type=int, default=20)
-    p = sub.add_parser("done", help="mark cards as woven into topic pages")
-    p.add_argument("ids", nargs="+")
+    p = sub.add_parser("weave", help="entities, topic pages, links and index across the cards (Sonnet)")
+    p.add_argument("--model", default="sonnet")
+    p.add_argument("--regroup", action="store_true", help="re-cut the topics of the whole base first")
+    p.add_argument("--all", action="store_true", help="rewrite every topic page, not only the changed ones")
     sub.add_parser("due", help="kept items past review_after (weekly lint)")
     for name, h in (("refresh", "re-capture, keep state"), ("keep", "still relevant: extend review_after"),
                     ("archive", "stale: move source page to wiki/_archive")):
@@ -1229,8 +1567,8 @@ def main() -> None:
         lock = open(ROOT / ".catalog.lock", "w")
         fcntl.flock(lock, fcntl.LOCK_EX)
     cat = Catalog()
-    {"intake": cmd_intake, "pipeline": cmd_pipeline, "capture": cmd_capture, "triage": cmd_triage, "set": cmd_set, "summarize": cmd_summarize, "pending": cmd_pending,
-     "done": cmd_done, "due": cmd_due, "refresh": cmd_refresh, "keep": cmd_keep, "archive": cmd_archive, "queue": cmd_queue, "status": cmd_status, "report": cmd_report,
+    {"intake": cmd_intake, "pipeline": cmd_pipeline, "capture": cmd_capture, "triage": cmd_triage, "set": cmd_set, "summarize": cmd_summarize, "weave": cmd_weave,
+     "due": cmd_due, "refresh": cmd_refresh, "keep": cmd_keep, "archive": cmd_archive, "queue": cmd_queue, "status": cmd_status, "report": cmd_report,
      "import-safari": cmd_import_safari, "sync": cmd_sync,
      "feedback": cmd_feedback, "calibrate": cmd_calibrate}[args.cmd](cat, args)
 

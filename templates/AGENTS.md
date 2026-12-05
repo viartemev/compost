@@ -17,9 +17,11 @@ the prompts `prompts/triage.md`, `prompts/summarize.md`); it works on the base i
 | `catalog.jsonl` | one record per URL: state, verdict, meta | **only `compost`** |
 | `raw/<type>/<id>.md` | captured content (article text, README, transcript, tweet) | `compost capture`; immutable |
 | `wiki/sources/<id>.md` | one card (конспект) per kept source | `compost summarize` (prompts/summarize.md) |
-| `wiki/topics/<slug>.md` | synthesis per topic, linking sources | agent (ingest, lint) |
-| `wiki/index.md` | catalog of topics | agent |
-| `wiki/log.md` | append-only chronology | agent |
+| `wiki/topics/<slug>.md` | synthesis per topic, linking sources | `compost weave` (prompts/weave.md) |
+| `wiki/entities/<slug>.md` | concept, tool, model, org or person met in ≥ 2 cards: what it is, where it appears | `compost weave` |
+| `entities.json` | entity registry: slug → name, type, aliases, one-line about | **only `compost`** |
+| `wiki/index.md` | topics and entities | `compost weave` |
+| `wiki/log.md` | append-only chronology | `compost weave`, agent |
 | `wiki/queue.md` | "read/watch in full" list | generated: `compost queue` |
 | `wiki/_archive/` | stale source cards | `compost archive` |
 | `profile.md` | reader's interests and calibration examples; triage and summarize read it | human, agent (calibrate) |
@@ -28,7 +30,7 @@ the prompts `prompts/triage.md`, `prompts/summarize.md`); it works on the base i
 | `AGENTS.md` | these instructions, refreshed by `compost init` | the tool |
 
 Item types: `article`, `github`, `youtube`, `x`. Statuses: `new → captured | failed | skipped → triaged → ingested → archived`
-(`ingested` = the source card exists; `woven` date = the agent has merged it into topic pages).
+(`ingested` = the source card exists; `woven` date = `compost weave` has merged it into its topic pages).
 Verdicts: `read` (worth full time), `summary` (the card is enough), `drop`.
 
 ## Rules
@@ -49,6 +51,7 @@ compost capture [--retry]    # fetch content → raw/ (links inside tweets becom
 compost triage               # claude -p (haiku) verdicts by prompts/triage.md + profile.md
 compost report               # HTML for human review → `compost set <id> <verdict> ...`
 compost summarize [ids]      # claude -p (sonnet) source cards for read/summary items → wiki/sources/
+compost weave [--regroup]    # entities, topic pages, card links, index (sonnet); --regroup re-cuts all topics
 compost status
 compost sync                 # commit the base, pull --rebase, push (one writing machine at a time)
 ```
@@ -62,20 +65,23 @@ context, `claude --resume` for follow-ups); plain text without links is a questi
 search. Config: `~/.config/compost/bot.env` (never in the repo). `compost-bot install` sets up a launchd agent;
 log: `~/Library/Logs/compost-bot.log`. The bot does not ingest: wiki pages are written by an agent (below).
 
-## Ingest (agent): weave cards into topics
+## Weave (scripted): the layer across cards
 
-Source cards are written by `compost summarize`. The agent's job is the cross-source layer.
-Take a batch from `compost pending -n 10` (tab-separated: id, verdict, score, topics, card path, raw path). For each:
+`compost weave` builds everything above the cards; run it after `summarize` (weekly is enough):
 
-1. Read the card (and the raw file only if the card lacks what a topic page needs). If the card is wrong, fix the
-   tool's `prompts/summarize.md` or `profile.md` and run `compost summarize --force <id>` rather than editing it by hand.
-2. Add a `## Связи` line to the card for related or contradicting sources you find.
-3. For each topic of the item: create or update `wiki/topics/<slug>.md`. **Integrate** — rewrite the synthesis so it
-   reflects the new source, don't just append. Note when a source contradicts or supersedes another.
-   Topic slugs come from triage; merge near-duplicates instead of creating new ones.
-4. Update `wiki/index.md`: every topic with a one-line description and source count.
-5. Append to `wiki/log.md`: `## [YYYY-MM-DD] ingest | <id> | <title>`.
-6. After the batch: `compost done <id> <id> ...` (marks them woven).
+1. Entities: Sonnet reads new cards in batches with the registry (`entities.json`) and names 2–6 entities per card
+   with a one-line note. Code merges spellings and aliases; an entity gets a page once ≥ 2 cards mention it.
+2. Topics: a topic gets a page once it has ≥ 2 cards. A page is rewritten when a card joined or left it; Sonnet
+   integrates the cards into the current text (prompts/weave.md), code appends the source list.
+   `--regroup` re-cuts the topics of the whole base first (prompts/regroup.md): use it when topics sprawl.
+3. Code rewrites each card's `## Связи` (topics, entities, cards sharing specific entities), `wiki/index.md` and
+   appends to `wiki/log.md`. Every link is checked: one that points to no live page becomes plain text.
+
+Topic and entity pages, `## Связи` in cards and the index are generated: don't edit them by hand, they are rewritten.
+To change them, change the tool's prompts or the cards. If a card is wrong, fix `prompts/summarize.md` or
+`profile.md` and run `compost summarize --force <id>`, then `compost weave`.
+
+The wiki is an Obsidian vault: open `wiki/` as a vault (links are `[[sources/<id>|title]]`, graph view works).
 
 ### Source card template (what `prompts/summarize.md` produces)
 
@@ -104,7 +110,7 @@ review_after: <YYYY-MM-DD or null>
 - 1–3 пункта применительно к profile.md. Если нечего — «—».
 
 ## Связи
-- [[topics/<slug>]]; похожие или противоречащие источники [[sources/<id>]].
+- generated by `compost weave`: topics, entities, similar cards
 ```
 
 Per type, add one section:
@@ -113,30 +119,9 @@ Per type, add one section:
 - `x`: keep it short; quote the key line verbatim. If the tweet's value is a link, point to that item's card.
 - verdict `read`: `## Зачем целиком` — one line on what the card can't convey.
 
-### Topic page template
+### Topic page
 
-```markdown
----
-topic: <slug>
-updated: <YYYY-MM-DD>
----
-
-# <название темы по-русски>
-
-1–3 абзаца: текущее понимание темы по всем источникам. Что устоялось, что спорно, куда движется.
-
-## Ключевые идеи
-- тезис — [[sources/<id>]], [[sources/<id2>]]
-
-## Инструменты и проекты
-- [[sources/gh-...]] — одна строка: что это и статус
-
-## Открытые вопросы и противоречия
-- ...
-
-## Источники
-- [[sources/<id>]] — одна строка (score)
-```
+Format: the tool's `prompts/weave.md`; frontmatter `topic`, `title`, `about`, `updated`, `sources`.
 
 ## Calibrate
 
@@ -155,7 +140,7 @@ after the control sample agrees ≥ 90%. Review the profile diff in the base's g
 
 ## Query (agent)
 
-Read `wiki/index.md` → relevant topics → source cards → `raw/` only if detail is missing. Answer in Russian with
+Read `wiki/index.md` → relevant topics and entities → source cards → `raw/` only if detail is missing. Answer in Russian with
 `[[sources/<id>]]` citations. If the answer is a useful synthesis that the wiki lacks, offer to file it into a topic page.
 
 ## Lint (agent, weekly)
@@ -163,8 +148,8 @@ Read `wiki/index.md` → relevant topics → source cards → `raw/` only if det
 1. `compost due` — kept items past `review_after`.
    - `github`: `compost refresh <id>`, then judge by fresh `pushed`/`archived`/`release`.
    - others: is it still relevant given newer sources in the same topic?
-   - Decide per item: `compost keep <id>` or `compost archive <id>`. On archive, remove or mark the source in
-     its topic pages so topics only cite live cards.
-2. Health checks across `wiki/`: orphan source cards (no topic links them), topics with < 2 sources (merge into a
-   neighbour), duplicate topics, contradictions between topic pages, broken `[[links]]`.
+   - Decide per item: `compost keep <id>` or `compost archive <id>`, then `compost weave`: topic pages that cited
+     an archived card are rewritten.
+2. Health checks: `compost weave` prints topics with a single card (merge them: `compost weave --regroup`);
+   look for duplicate entities in `wiki/index.md` and contradictions between topic pages; fix the prompts, not pages.
 3. Append `## [YYYY-MM-DD] lint | kept N, archived M, merged K` to `wiki/log.md`.
