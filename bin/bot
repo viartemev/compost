@@ -210,8 +210,16 @@ def card(it: dict) -> tuple[str, list | None]:
     text = f"{head}\n{sub}\n{VERDICT[v]} · {it.get('score', '?')}/10" + (" (вручную)" if it.get("override") else "")
     if it.get("reason"):
         text += f"\n<i>{e(it['reason'])}</i>"
-    if summary := summary_md(it):
-        text += "\n\n" + md_html(summary) + "\n\n<i>💬 Ответь на это сообщение, чтобы обсудить</i>"
+    if summary := summary_md(it):  # TL;DR in sight, the rest folded: one screen per link
+        tl, _, rest = summary.partition("\n## ")
+        text += "\n\n" + md_html(tl)
+        if rest:
+            folded = md_html("## " + rest)
+            room = LIMIT - len(text) - 120  # one message, so the quote is never split (md_html keeps tags per line)
+            if len(folded) > room:
+                folded = folded[:room].rsplit("\n", 1)[0] + "\n…"
+            text += f"\n<blockquote expandable>{folded}</blockquote>"
+        text += "\n<i>💬 Ответь, чтобы обсудить</i>"
     elif it.get("gist"):  # no конспект (dropped or not yet written): say what it is, so the vote is informed
         text += f"\n\n{e(it['gist'])}"
     vote = ("down" if v == "drop" else "up") if it.get("override") else None  # the reader's own verdict, if any
