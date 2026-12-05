@@ -309,11 +309,17 @@ def capture_github(it: dict) -> tuple[str, dict, str]:
         if iss:
             meta["issue"] = {"title": iss["title"], "state": iss["state"], "comments": iss["comments"], "created": iss["created_at"][:10]}
             body.append(f"## {deep[0]} #{deep[1]}: {iss['title']}\n\n{iss.get('body') or ''}")
+    folder = None
+    if deep[:1] == ["tree"] and len(deep) >= 3:  # a link to a folder: the folder's README is the item, not the repo's
+        f = gh_api(f"repos/{owner}/{repo}/readme/{'/'.join(deep[2:])}?ref={deep[1]}", raw=True)
+        if f:
+            folder = "/".join(deep[2:])
+            body.append(f"## README: {folder}\n\n{f}")
     is_readme = deep[:1] == ["blob"] and deep[-1].lower().startswith("readme")
-    readme = None if is_readme else gh_api(f"repos/{owner}/{repo}/readme", raw=True)
+    readme = None if is_readme or folder else gh_api(f"repos/{owner}/{repo}/readme", raw=True)
     if readme:
         body.append(f"## README\n\n{readme}")
-    title = r["full_name"] + (f" — {r['description']}" if r.get("description") else "")
+    title = f"{r['full_name']}/{folder}" if folder else r["full_name"] + (f" — {r['description']}" if r.get("description") else "")
     return title, meta, "\n\n".join(body)
 
 
@@ -698,16 +704,20 @@ def archive_card(it: dict) -> None:
         it.update(status="triaged", page=None)
 
 
-GH_STALE_DAYS = 183  # a repo without pushes for ~6 months is not worth a card
+GH_STALE_DAYS = 183  # a repo without pushes for ~6 months is not worth a card...
+GH_POPULAR = 5000  # ...unless it is this popular: then it is often finished text (a manifesto, a CLAUDE.md), not dead code
 
 
 def stale_repo(it: dict) -> str | None:
-    """Deterministic drop rule for GitHub: archived or no pushes for GH_STALE_DAYS. Returns the reason."""
+    """Deterministic drop rule for GitHub: archived, or no pushes for GH_STALE_DAYS and under GH_POPULAR stars.
+    Returns the reason. A quiet popular repo is left to the model, which sees `pushed`."""
     m = it.get("meta") or {}
     if it["type"] != "github" or not m.get("pushed"):
         return None
     if m.get("archived"):
         return "репозиторий в архиве"
+    if (m.get("stars") or 0) >= GH_POPULAR:
+        return None
     days = (dt.date.today() - dt.date.fromisoformat(m["pushed"])).days
     return f"нет коммитов {days // 30} мес. (последний {m['pushed']})" if days > GH_STALE_DAYS else None
 
