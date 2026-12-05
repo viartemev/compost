@@ -3,6 +3,7 @@
 Run: uvx pytest tests
 """
 
+import argparse
 import importlib.machinery
 import importlib.util
 import json
@@ -89,3 +90,11 @@ def test_russian_word_finds_its_english_counterpart(compost):
 def test_skipped_items_and_stop_words(compost):
     assert "a-skipped" not in ids(compost, "zoekt mirror")
     assert ids(compost, "для как что") == []
+
+
+def test_eval_judges_a_broad_query_on_as_many_results_as_it_expects(compost, capsys):
+    top2 = [i["title"] for i in compost.search(compost.Catalog(), "агентов")[:2]]
+    compost.SEARCH_EVAL.write_text(json.dumps({"q": "агентов", "expect": top2}, ensure_ascii=False) + "\n")
+    compost.cmd_find(compost.Catalog(), argparse.Namespace(eval=True, limit=1, query=[]))
+    out = capsys.readouterr().out
+    assert "2/2  агентов (@2)" in out and "MRR 1.00" in out  # at @1 the second one would count as a miss

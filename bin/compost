@@ -1585,13 +1585,20 @@ def cmd_find(cat: Catalog, args) -> None:
         sys.exit(f"нет {SEARCH_EVAL.name}: строки вида {{\"q\": \"запрос\", \"expect\": [\"кусок заголовка\", ...]}}")
     cases = [json.loads(ln) for ln in SEARCH_EVAL.read_text().splitlines() if ln.strip()]
     found = total = 0
+    rr = 0.0
     for c in cases:
-        titles = [(i.get("title") or "").lower() for i in search(cat, c["q"])[: args.limit]]
-        hit = [e for e in c["expect"] if any(e.lower() in t for t in titles)]
-        found, total = found + len(hit), total + len(c["expect"])
+        # A query with more expected sources than the limit is judged on as many results as it expects (R-precision):
+        # a broad query whose list names every relevant card does not fail just because the base grew.
+        k = max(args.limit, len(c["expect"]))
+        titles = [(i.get("title") or "").lower() for i in search(cat, c["q"])]
+        hit = [e for e in c["expect"] if any(e.lower() in t for t in titles[:k])]
+        first = next((n for n, t in enumerate(titles, 1) if any(e.lower() in t for e in c["expect"])), None)
+        found, total, rr = found + len(hit), total + len(c["expect"]), rr + (1 / first if first else 0)
         miss = [e for e in c["expect"] if e not in hit]
-        print(f"  {len(hit)}/{len(c['expect'])}  {c['q']}" + (f"   не нашёл: {', '.join(miss)}" if miss else ""))
-    print(f"recall@{args.limit}: {found}/{total} = {100 * found // max(total, 1)}%")
+        print(f"  {len(hit)}/{len(c['expect'])}  {c['q']}" + (f" (@{k})" if k > args.limit else "")
+              + (f"   не нашёл: {', '.join(miss)}" if miss else ""))
+    print(f"recall@{args.limit}: {found}/{total} = {100 * found // max(total, 1)}%   "
+          f"MRR {rr / max(len(cases), 1):.2f} (1.00: первая ожидаемая всегда первой)")
 
 
 # ---------------------------------------------------------------- lint helpers

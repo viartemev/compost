@@ -153,7 +153,10 @@ before any card is written:
    `compost feedback item <id> <read|summary|drop>` and the reader's words with `compost feedback why <id> <text>`;
    then `compost calibrate` and `compost triage --again`.
 4. `compost summarize`, then `compost weave`. Report counts and cost.
-5. `compost find --eval`: recall must not fall below the last run; a miss means a card or the search needs fixing.
+5. `compost find --eval`: recall and MRR must not fall below the last run. A query with more expected sources than
+   the limit is judged on as many results as it expects, so a broad query's list must name every card that answers
+   it: add the new ones (look at the cards of its topic, keep only those that answer the query). Then a miss means a
+   card or the search needs fixing.
 
 ### By hand (agent): when the reader disputes a score in a conversation
 
