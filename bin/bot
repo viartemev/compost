@@ -212,6 +212,8 @@ def card(it: dict) -> tuple[str, list | None]:
 
 
 def send_card(chat: int, it: dict, reply_to: int | None = None, prefix: str = "") -> None:
+    if it.get("alias") and (repo := compost.Catalog().items.get(it["alias"])):  # a product page stands for its repo
+        prefix, it = prefix + "🔗 Это продукт на GitHub — разбираю его репозиторий\n", repo
     text, buttons = card(it)
     send(chat, prefix + text, reply_to, buttons, id=it["id"])
 
@@ -402,6 +404,7 @@ def process(batch: list[dict]) -> None:
         compost_cmd("pipeline")  # intake, capture, triage; plus tweet links, primary sources, hub picks
         cat = compost.Catalog()
         ids += [c["id"] for c in cat.items.values() if c.get("parent") in ids and c.get("role") != "context"]
+        ids += [cat.items[i]["alias"] for i in ids if i in cat.items and cat.items[i].get("alias")]  # repo already known
         compost_cmd("summarize", *ids)  # only kept ones get a конспект; the rest are skipped inside
     except Exception as e:  # noqa: BLE001 - report to the user, keep the bot alive
         log("pipeline error:", e)
@@ -413,7 +416,8 @@ def process(batch: list[dict]) -> None:
             if it := cat.items.get(iid):
                 send_card(b["chat"], it, b["msg"])
             parent = cat.items.get(iid) or {}
-            for child in (c for c in cat.items.values() if c.get("parent") == iid and c.get("role") != "context"):
+            for child in (c for c in cat.items.values() if c.get("parent") == iid and c.get("role") != "context"
+                          and c["id"] != parent.get("alias")):  # the alias repo is already in the card above
                 where = "ссылка из твита" if parent.get("type") == "x" else "из подборки"
                 send_card(b["chat"], child, b["msg"], prefix=f"↳ {where}\n")
 

@@ -213,6 +213,20 @@ class Dead(Exception):
     """Source is gone (404/410/deleted)."""
 
 
+class ProductPage(Exception):
+    """The page is a project's site; the project is its GitHub repo (args[0])."""
+
+
+def alias_to_repo(cat: Catalog, it: dict, repo_url: str, why: str) -> str:
+    """A product page stands for its repo: the repo becomes the item, the page an alias of it. Call under cat.lock."""
+    rid = normalize(repo_url)["id"]
+    add_url(cat, repo_url, source=f"product {it['id']}", parent=it["id"])
+    archive_card(it)
+    it.update(status="skipped", reason=f"{why} → {rid}", alias=rid)
+    it.pop("verdict", None)
+    return rid
+
+
 def http_get(url: str, timeout: int = 30) -> tuple[bytes, str, str]:
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en,ru;q=0.8"})
     try:
@@ -408,6 +422,12 @@ def capture_article(it: dict) -> tuple[str, dict, str]:
     warnings.filterwarnings("ignore", message="SOCKS support")  # urllib3 import noise; we fetch via urllib
     import trafilatura
 
+    u = urllib.parse.urlsplit(it["url"])
+    seg = u.path.strip("/").split("/")[0]
+    if u.hostname and u.hostname.endswith(".github.io") and seg:  # GitHub Pages of a repo: the product is the repo
+        owner = u.hostname.removesuffix(".github.io")
+        if r := gh_api(f"repos/{owner}/{seg}"):
+            raise ProductPage(f"https://github.com/{r['full_name']}")
     data, ctype, final = http_get(it["url"])
     meta: dict = {"final_url": final} if final.rstrip("/") != it["url"].rstrip("/") else {}
     if "pdf" in ctype or data[:5] == b"%PDF-":
@@ -430,6 +450,8 @@ def capture_article(it: dict) -> tuple[str, dict, str]:
             out[u] = anchor.strip()[:100]
     if out:  # main-content links only (trafilatura drops nav/footers); kept in raw/, not in the catalog
         meta["outlinks"] = [[a, u] for u, a in list(out.items())[:MAX_OUTLINKS]]
+    if repos := page_repos(data.decode("utf-8", "replace")):  # anywhere on the page: a landing links its repo in the nav
+        meta["repos"] = repos
     if m:
         meta |= {k: v for k, v in {"author": m.author, "published": m.date, "site": m.sitename, "description": m.description}.items() if v}
     if it["url"].startswith("https://arxiv.org/abs/"):  # abs page = metadata; the paper itself is the PDF
@@ -438,6 +460,22 @@ def capture_article(it: dict) -> tuple[str, dict, str]:
     if not md or len(md) < 200:
         raise RuntimeError("empty extract (JS-only page, paywall or login wall)")
     return (m.title if m and m.title else it["url"]), meta, md
+
+
+GH_NOT_OWNERS = {"sponsors", "features", "about", "orgs", "topics", "marketplace", "login", "settings", "apps",
+                 "collections", "enterprise", "pricing", "site", "security", "customer-stories", "readme", "trending",
+                 "explore", "solutions", "resources", "events", "signup", "join", "contact", "team", "github"}
+
+
+def page_repos(html_text: str) -> list[str]:
+    """GitHub repo URLs linked from a page, most frequent first (at most 5)."""
+    hits: dict[str, int] = {}
+    for owner, repo in re.findall(r"https?://(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)", html_text):
+        repo = repo.removesuffix(".git")
+        if owner.lower() not in GH_NOT_OWNERS and repo not in (".", ".."):
+            u = f"https://github.com/{owner}/{repo}"
+            hits[u] = hits.get(u, 0) + 1
+    return sorted(hits, key=lambda u: -hits[u])[:5]
 
 
 def write_raw(it: dict, title: str, meta: dict, body: str) -> Path:
@@ -468,6 +506,10 @@ def capture_one(cat: Catalog, it: dict) -> None:
                       raw=str(path.relative_to(ROOT)), chars=len(body), captured=TODAY)
             it.pop("error", None)
         print(f"  ✓ {it['id']:<40} {title[:70]}")
+    except ProductPage as e:
+        with cat.lock:
+            rid = alias_to_repo(cat, it, e.args[0], "сайт проекта на GitHub Pages")
+        print(f"  → {it['id']:<40} {rid}")
     except Dead as e:
         with cat.lock:
             it.update(status="skipped", reason=f"dead: {e}"[:200])
@@ -578,7 +620,7 @@ TRIAGE_SCHEMA = {
             "topics": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
             "reason": {"type": "string"},
             "gist": {"type": "string"},
-            "kind": {"type": "string", "enum": ["self", "wrapper", "hub"]},
+            "kind": {"type": "string", "enum": ["self", "wrapper", "hub", "product"]},
             "follow": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
         },
         "required": ["id", "verdict", "score", "shelf", "topics", "reason", "gist", "kind", "follow"],
@@ -682,7 +724,13 @@ def cmd_triage(cat: Catalog, args) -> None:
                       review_after=review_after(it, v["shelf"]))
             if it["status"] == "captured":
                 it["status"] = "triaged"
-            allowed = {u for _, u in raw_meta(it).get("outlinks", [])} if it["type"] == "article" else set()
+            allowed = ({u for _, u in raw_meta(it).get("outlinks", [])} | set((it.get("meta") or {}).get("repos", []))
+                       if it["type"] == "article" else set())
+            repo = next((u for u in v["follow"] if u in allowed and normalize(u).get("type") == "github"), None)
+            if v["kind"] == "product" and repo:  # judged as the repo: stars, activity, the staleness rule, no duplicates
+                print(f"  → {it['id']}: страница продукта, {alias_to_repo(cat, it, repo, 'страница продукта')}")
+                got += 1
+                continue
             follow = [u for u in v["follow"] if u in allowed][: 3 if v["kind"] == "wrapper" else 5]
             it["kind"] = v["kind"]
             if follow and v["verdict"] != "drop":  # wrapper: read primary sources with it; hub: they become items
