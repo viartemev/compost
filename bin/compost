@@ -1584,23 +1584,113 @@ def cmd_refresh(cat: Catalog, args) -> None:
 
 
 def cmd_keep(cat: Catalog, args) -> None:
-    """Lint decided the item is still relevant: push review_after forward by its shelf life."""
+    """Still relevant: push review_after forward by its shelf life; an archived card comes back to the wiki."""
     for iid in args.ids:
         it = cat.items[iid]
+        page = ROOT / it["page"] if it.get("page") else None
+        if it["status"] == "archived" and page and page.exists():
+            dest = WIKI / "sources" / page.name
+            if dest.exists():
+                print(f"  ? {iid}: {dest.name} уже есть в wiki/sources")
+                continue
+            page.rename(dest)
+            it.update(status="ingested", page=str(dest.relative_to(ROOT)))
+            it.pop("archived", None)
+            print(f"  ↩ {iid}: снова в вики, нужен weave")
         it.update(review_after=review_after(it, it.get("shelf", "normal")), reviewed=TODAY)
     cat.save()
 
 
+def archive_item(it: dict) -> None:
+    """Stale: move its source page out of the live wiki."""
+    page = ROOT / it["page"] if it.get("page") else None
+    if page and page.exists():
+        page.rename(WIKI / "_archive" / page.name)
+    it.update(status="archived", archived=TODAY, page=f"wiki/_archive/{page.name}" if page else None)
+
+
 def cmd_archive(cat: Catalog, args) -> None:
-    """Lint decided the item is stale: move its source page out of the live wiki."""
+    """Lint decided the item is stale."""
     for iid in args.ids:
-        it = cat.items[iid]
-        page = ROOT / it["page"] if it.get("page") else None
-        if page and page.exists():
-            page.rename(WIKI / "_archive" / page.name)
-        it.update(status="archived", archived=TODAY, page=f"wiki/_archive/{page.name}" if page else None)
+        archive_item(cat.items[iid])
     cat.save()
     cmd_queue(cat, args)
+
+
+LINT_SCHEMA = {
+    "type": "object",
+    "properties": {"items": {"type": "array", "items": {"type": "object", "properties": {
+        "id": {"type": "string"}, "keep": {"type": "boolean"}, "reason": {"type": "string"}},
+        "required": ["id", "keep", "reason"]}}},
+    "required": ["items"],
+}
+LINT_BATCH = 10  # cards per model call: each comes with its card and the newer cards of its topics
+
+
+def tldr(it: dict) -> str:
+    m = re.search(r"\*\*TL;DR:\*\*\s*(.+)", card_text(it))
+    return m.group(1).strip() if m else ""
+
+
+def cmd_lint(cat: Catalog, args) -> None:
+    """Unattended lint of the cards past review_after. GitHub: fresh repo data and the staleness rule. The rest: the
+    model, which sees the newer cards of the same topics. Archiving rewrites the topic pages that cited the card."""
+    due = [i for i in cat.items.values() if i["status"] == "ingested" and i.get("review_after")
+           and i["review_after"] <= TODAY and i.get("page") and (ROOT / i["page"]).exists()]
+    keep: list[tuple[dict, str]] = []
+    drop: list[tuple[dict, str]] = []
+    for it in (i for i in due if i["type"] == "github"):
+        prev = {k: it.get(k) for k in ("reason", "error", "attempts")}
+        capture_one(cat, it)  # fresh stars, pushes, archived flag
+        status = it["status"]
+        it["status"] = "ingested"
+        for k, v in prev.items():  # a capture reports into these; the card keeps its own
+            if v is None:
+                it.pop(k, None)
+            else:
+                it[k] = v
+        if status == "skipped":
+            drop.append((it, "репозиторий удалён или закрыт"))
+            continue
+        if status != "captured":  # a network failure: judge it next week
+            continue
+        refresh_card_meta(it)
+        why = stale_repo(it)
+        (drop if why else keep).append((it, why or "репозиторий живой"))
+    others = [i for i in due if i["type"] != "github"]
+    cost = 0.0
+    live = live_cards(cat)
+    for n in range(0, len(others), LINT_BATCH):
+        batch = others[n : n + LINT_BATCH]
+        blocks = []
+        for it in batch:
+            newer = [c for c in live if c is not it and set(c.get("topics") or []) & set(it.get("topics") or [])
+                     and (c.get("ingested") or "") > (it.get("ingested") or "")]
+            blocks.append(f"## {it['id']} · {it['type']} · конспект от {it.get('ingested')}\n\n{card_text(it)[:4000]}\n\n"
+                          f"### Новее в той же теме ({len(newer)})\n\n"
+                          + ("\n".join(f"- {label(c.get('title') or '')} ({c.get('ingested')}) — {tldr(c)}" for c in newer[:15]) or "—"))
+        prompt = ((TOOL / "prompts" / "lint.md").read_text() + f"\n\n# Профиль читателя\n\n{(ROOT / 'profile.md').read_text()}"
+                  f"\n\n# Сегодня\n\n{TODAY}\n\n# Конспекты ({len(batch)})\n\n" + "\n\n".join(blocks))
+        out = claude_p(prompt, args.model, "Ты пересматриваешь личную базу знаний читателя.", schema=LINT_SCHEMA)
+        cost += out.get("total_cost_usd", 0)
+        for v in out["structured_output"]["items"]:
+            it = cat.items.get(v["id"])
+            if it in batch:
+                (keep if v["keep"] else drop).append((it, v["reason"]))
+    for it, _ in keep:
+        it.update(review_after=review_after(it, it.get("shelf", "normal")), reviewed=TODAY)
+    for it, _ in drop:
+        archive_item(it)
+    cat.save()
+    for mark, rows in (("✓", keep), ("🗄", drop)):
+        for it, why in rows:
+            print(f"  {mark} {(it.get('title') or it['id'])[:70]} — {why}")
+    if due:
+        with (WIKI / "log.md").open("a") as f:
+            f.write(f"\n## [{TODAY}] lint | kept {len(keep)}, archived {len(drop)}\n")
+    if drop:
+        cmd_weave(cat, argparse.Namespace(model=args.model, regroup=False, all=False))
+    print(f"lint: оставил {len(keep)}, в архив {len(drop)}" + (f", ${cost:.2f}" if cost else ""))
 
 
 def md_text(s: str) -> str:
@@ -1886,6 +1976,8 @@ def main() -> None:
     p.add_argument("--regroup", action="store_true", help="re-cut the topics of the whole base first")
     p.add_argument("--all", action="store_true", help="rewrite every topic page, not only the changed ones")
     sub.add_parser("due", help="kept items past review_after (weekly lint)")
+    p = sub.add_parser("lint", help="keep or archive the cards past review_after, unattended; then weave")
+    p.add_argument("--model", default="sonnet")
     for name, h in (("refresh", "re-capture, keep state"), ("keep", "still relevant: extend review_after"),
                     ("archive", "stale: move source page to wiki/_archive")):
         sub.add_parser(name, help=h).add_argument("ids", nargs="+")
@@ -1910,7 +2002,7 @@ def main() -> None:
     cat = Catalog()
     {"intake": cmd_intake, "pipeline": cmd_pipeline, "capture": cmd_capture, "triage": cmd_triage, "set": cmd_set, "summarize": cmd_summarize, "weave": cmd_weave,
      "due": cmd_due, "refresh": cmd_refresh, "keep": cmd_keep, "archive": cmd_archive, "queue": cmd_queue, "status": cmd_status, "report": cmd_report, "find": cmd_find,
-     "import-safari": cmd_import_safari, "sync": cmd_sync,
+     "import-safari": cmd_import_safari, "sync": cmd_sync, "lint": cmd_lint,
      "feedback": cmd_feedback, "calibrate": cmd_calibrate}[args.cmd](cat, args)
 
 

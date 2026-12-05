@@ -10,6 +10,8 @@
 - plain text, no links  -> question to the whole wiki (agentic search over wiki/ and raw/)
 - /find words           -> instant keyword search (BM25, dropped links too); /s_<key> opens a card
 - 👍/👎 under a card      -> feedback for calibration; 👍 on a dropped link writes its конспект
+- /weave                 -> topic pages, entities, links across the cards (compost weave), then sync
+- every night            -> compost sync (the base off this machine); on Mondays compost lint first, with a report
 Only TELEGRAM_OWNER_ID is served. Config: ~/.config/compost/bot.env (TELEGRAM_BOT_TOKEN, TELEGRAM_OWNER_ID).
 
   compost-bot            run (long polling) for the base in $COMPOST_HOME (default ~/compost)
@@ -41,6 +43,7 @@ LABEL = "com.compost.bot"
 DEBOUNCE = 30  # seconds of quiet before processing, so a burst of shares becomes one pipeline run
 CHAT_MODEL = "sonnet"
 LIMIT = 3900  # Telegram caps a message at 4096 chars
+NIGHTLY_HOUR = 4  # local time of the daily sync; Monday's run also lints
 
 _loader = importlib.machinery.SourceFileLoader("compost", str(COMPOST))
 _spec = importlib.util.spec_from_loader("compost", _loader)
@@ -201,6 +204,8 @@ def card(it: dict) -> tuple[str, list | None]:
         return f"{head}\n{sub}\n⚠️ Не скачалось: {e(it.get('error', ''))}\nПовторю при следующем прогоне.", None
     if not it.get("verdict"):
         return f"{head}\n{sub}\n⏳ {it['status']}", None
+    if it["status"] == "archived":
+        sub += f"\n🗄 В архиве с {it.get('archived', '?')}: 👍 вернёт в базу"
     v = it["verdict"]
     text = f"{head}\n{sub}\n{VERDICT[v]} · {it.get('score', '?')}/10" + (" (вручную)" if it.get("override") else "")
     if it.get("reason"):
@@ -227,6 +232,28 @@ def link_line(i: dict) -> str:
 
 
 # ---------------------------------------------------------------- work
+
+
+def weave_now(chat: int) -> None:
+    send(chat, "Собираю темы и связи, это несколько минут.")
+    out = compost_cmd("weave", timeout=3600)
+    compost_cmd("sync")
+    report = [ln.strip() for ln in out.splitlines() if ln.startswith(("готово", "  темы", "  ✗", "  ✓"))]
+    send(chat, f"<b>Weave</b>\n<pre>{html.escape(chr(10).join(report) or out.strip()[-800:])}</pre>")
+
+
+def nightly(chat: int, lint: bool) -> None:
+    """Daily: sync the base, so it is not only on this machine. Mondays: lint first, report only if it did something."""
+    try:
+        if lint:
+            out = compost_cmd("lint", timeout=3600).strip()
+            if out and not out.splitlines()[-1].endswith("оставил 0, в архив 0"):
+                send(chat, f"<b>Lint</b>\n<pre>{html.escape(out.strip()[-1500:])}</pre>")
+        compost_cmd("sync")
+    except Exception as e:  # noqa: BLE001 - nobody watches the log at 4 am: say it in the chat
+        log("nightly error:", e)
+        send(chat, f"⚠️ Ночная задача не удалась: {html.escape(str(e))}")
+
 
 
 def compost_cmd(*args: str, timeout: int = 1800) -> str:
@@ -280,6 +307,8 @@ def override(cq: dict, vote: str, short: str) -> None:
     # 👍 keeps the model's read/summary or rescues a drop; buttons on older cards carry a verdict instead of a vote
     answer = {"up": "ok" if old != "drop" else "summary", "down": "drop"}.get(vote, vote)
     compost_cmd("feedback", "item", it["id"], answer)  # applies the verdict and keeps it for calibration
+    if vote == "up" and it["status"] == "archived":  # found in the archive and wanted: back to the wiki
+        compost_cmd("keep", it["id"])
     log(f"vote {it['id']}: {vote} ({old} -> {answer})")
     cat = compost.Catalog()
     if cat.items[it["id"]]["verdict"] != "drop" and not it.get("page"):
@@ -340,7 +369,8 @@ HELP = ("<b>Как пользоваться</b>\n\n"
         "💬 <b>Ответ на карточку</b> — обсудим этот источник, у меня будет его полный текст. Отвечай на мои ответы, "
         "чтобы продолжить разговор.\n"
         "❓ <b>Вопрос текстом</b> без ссылки — отвечу по всей базе.\n\n"
-        "/find слова — быстрый поиск по базе\n/status — состояние базы")
+        "/find слова — быстрый поиск по базе\n/weave — собрать новые конспекты в темы и связи\n/status — состояние базы\n\n"
+        "Каждую ночь база сохраняется в git, по понедельникам устаревшее уходит в архив.")
 
 
 def urls_of(msg: dict) -> list[str]:
@@ -381,6 +411,9 @@ def on_message(msg: dict, pending: list, chat_pool: ThreadPoolExecutor, work_poo
         return False
     if cmd == "/find":
         find(chat, mid, arg)
+        return False
+    if cmd == "/weave":
+        work_pool.submit(job, weave_now, chat)
         return False
     if cmd.startswith("/s_"):
         it = by_key(compost.Catalog(), cmd[3:])
@@ -439,6 +472,7 @@ def run() -> None:
     me = tg("getMe")
     log(f"bot @{me['username']} started, owner={owner or 'NOT SET'}")
     tg("setMyCommands", commands=[{"command": "find", "description": "поиск по базе"},
+                                  {"command": "weave", "description": "собрать новые конспекты в темы"},
                                   {"command": "status", "description": "состояние базы"},
                                   {"command": "help", "description": "как пользоваться"}])
     work = ThreadPoolExecutor(max_workers=1)  # pipeline and verdict overrides: in order, they write the catalog
@@ -446,7 +480,12 @@ def run() -> None:
     pending: list[dict] = []
     last = 0.0
     offset = 0
+    night = ""  # date of the last daily run; a restart runs it again, which is harmless
     while True:
+        now = time.localtime()
+        if owner and now.tm_hour >= NIGHTLY_HOUR and night != time.strftime("%Y-%m-%d", now):
+            night = time.strftime("%Y-%m-%d", now)
+            work.submit(job, nightly, owner, now.tm_wday == 0)
         wait = 25 if not pending else max(1, int(DEBOUNCE - (time.time() - last)))
         try:
             updates = tg("getUpdates", http_timeout=wait + 15, timeout=wait, offset=offset,

@@ -64,6 +64,7 @@ compost capture              # fetch content → raw/
 compost triage               # claude -p (haiku): verdict, score, topics
 compost summarize            # claude -p (sonnet): source cards → wiki/sources/, final verdict on the full text
 compost weave [--regroup]    # entities, topic pages, card links, index (sonnet)
+compost lint                 # cards past review_after: keep or archive (GitHub by fresh data, the rest by Sonnet)
 compost pipeline             # intake + capture + triage until nothing new
 compost status | queue | report | set <id> <verdict>
 compost find <words> [--eval]  # keyword search; --eval checks the base's search-eval.jsonl
@@ -79,7 +80,8 @@ link, a card $0.01–0.2.
 Config in `~/.config/compost/bot.env` (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_OWNER_ID`), never in a repo. `compost-bot` runs
 long polling; `compost-bot install` installs a launchd agent for the current base. Send links → cards with verdict
 and summary; 👍 keeps a source (writes its card if missing), 👎 drops it, both are feedback for calibration. Reply
-to a card to discuss the source; plain text is a question to the whole base; `/find` is keyword search.
+to a card to discuss the source; plain text is a question to the whole base; `/find` is keyword search; `/weave`
+rebuilds topics and links. Every night the bot syncs the base; on Mondays it runs `compost lint` first.
 
 ## Wiki
 

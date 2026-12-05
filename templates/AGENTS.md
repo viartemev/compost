@@ -54,6 +54,7 @@ compost report               # HTML for human review → `compost set <id> <verd
 compost summarize [ids]      # claude -p (sonnet) source cards for read/summary items → wiki/sources/;
                              # a card missing a required section is retried once, then on the next run
 compost weave [--regroup]    # entities, topic pages, card links, index (sonnet); --regroup re-cuts all topics
+compost lint                 # cards past review_after: keep or archive, unattended; then weave (the bot, Mondays)
 compost status
 compost find <words>         # keyword search (BM25 by prefix, dropped links too); --eval checks search-eval.jsonl
 compost sync                 # commit the base, pull --rebase, push (one writing machine at a time)
@@ -65,13 +66,15 @@ compost sync                 # commit the base, pull --rebase, push (one writing
 and after 30 s of quiet runs intake → capture → triage → summarize and replies with a card (verdict + конспект) per
 link; 👍 under a card keeps it and writes its card, 👎 drops it (both via `compost feedback`). A reply to a
 card starts a conversation about that source (full raw text in context, `claude --resume` for follow-ups); plain
-text without links is a question to the whole wiki; `/find` is keyword search.
+text without links is a question to the whole wiki; `/find` is keyword search; `/weave` runs `compost weave` and
+`compost sync`. Every night the bot runs `compost sync`, on Mondays `compost lint` first (see Lint).
 Config: `~/.config/compost/bot.env` (never in the repo). `compost-bot install` sets up a launchd agent;
 log: `~/Library/Logs/compost-bot.log`. The bot does not ingest: wiki pages are written by an agent (below).
 
 ## Weave (scripted): the layer across cards
 
-`compost weave` builds everything above the cards; run it after `summarize` (weekly is enough):
+`compost weave` builds everything above the cards. The reader runs it with `/weave` in the bot after new cards
+(weekly is enough); an agent runs it after a bulk import:
 
 1. Entities: Sonnet reads new cards in batches with the registry (`entities.json`) and names 2–6 entities per card
    with a one-line note. Only established terms and named things are entities; theses belong in topic pages. Code
@@ -167,14 +170,18 @@ Read `wiki/index.md` → relevant topics and entities → source cards → `raw/
 term, `compost find <words>` ranks every judged link, dropped ones included. Answer in Russian with
 `[[sources/<id>]]` citations. If the answer is a useful synthesis that the wiki lacks, offer to file it into a topic page.
 
-## Lint (agent, weekly)
+## Lint
 
-1. `compost due` — kept items past `review_after`.
-   - `github`: `compost refresh <id>`, then judge by fresh `pushed`/`archived`/`release`.
-   - others: is it still relevant given newer sources in the same topic?
-   - Decide per item: `compost keep <id>` or `compost archive <id>`, then `compost weave`: topic pages that cited
-     an archived card are rewritten.
+Unattended: the bot runs `compost lint` on Monday nights and reports in the chat when it kept or archived something.
+GitHub cards are judged by fresh repo data and the staleness rule; the rest by Sonnet (the tool's `prompts/lint.md`)
+against the newer cards of the same topics; archiving runs `compost weave`, and `wiki/log.md` gets a lint line. Every
+night the bot also runs `compost sync`. An archived card stays in the catalog: `compost find` still shows it.
+
+When the reader asks an agent for a lint, do the rest by hand:
+
+1. If the reader disputes an archived card: `compost keep <id>` brings it back to the wiki (👍 on its card in the bot
+   does the same), then `compost weave`.
 2. Health checks: `compost weave` prints topics with a single card and topics over 25 cards (both: `compost weave
    --regroup`, which re-cuts topics to the base's size);
    look for duplicate entities in `wiki/index.md` and contradictions between topic pages; fix the prompts, not pages.
-3. Append `## [YYYY-MM-DD] lint | kept N, archived M, merged K` to `wiki/log.md`.
+3. Append `## [YYYY-MM-DD] lint | merged K` to `wiki/log.md` if you re-cut topics.
