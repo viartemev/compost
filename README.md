@@ -69,6 +69,7 @@ compost pipeline             # intake + capture + triage until nothing new
 compost paste <id> [file]    # a failed link (paywall, login, JS-only): capture it from its text or PDF
 compost status | queue | report | set <id> <verdict>
 compost find <words> [--eval]  # keyword search; --eval checks the base's search-eval.jsonl
+compost scout [names] [--dry-run]  # new links from the sources in compost.toml → scout.jsonl
 compost feedback item <id> <verdict|ok> | topic <slug> <mine|best|not-mine|ok> | why <target> <text>
 compost calibrate            # fold feedback into profile.md
 ```
@@ -88,6 +89,14 @@ overrides it for one run. The bot's conversations stay on Claude Code: they use 
 
 A weaker model writes worse cards and topic pages without any error: move `triage` first, and `summarize` or `weave`
 only after comparing a few cards and `compost find --eval`.
+
+## Sources
+
+The reverse direction: instead of waiting for links, the base looks for them. `[[sources]]` tables in `compost.toml`
+name collectors and their settings; `compost scout` runs them and keeps new candidates in `scout.jsonl` (30 days),
+skipping links the catalog already has, judged or dropped, and repeats of earlier runs. Candidates stay out of the
+catalog until they are judged. Collectors: `hn` (Hacker News via Algolia: the front page and stories with ≥
+`min_points`, window `hours`).
 
 ## Telegram bot
 

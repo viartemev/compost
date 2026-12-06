@@ -27,6 +27,7 @@ the prompts `prompts/triage.md`, `prompts/summarize.md`); it works on the base i
 | `profile.md` | reader's interests and calibration examples; triage and summarize read it | human, agent (calibrate) |
 | `skip-hosts.txt` | hosts never captured (e.g. corporate) | human |
 | `compost.toml` | which provider and model run each task (default: Claude Code); no keys | human |
+| `scout.jsonl` | candidates from the sources in `compost.toml` (HN, …), not yet judged; kept 30 days | **only `compost`** |
 | `feedback.jsonl` | the reader's corrections (👍/👎 in the bot, answers to the agent); `compost calibrate` folds them into the profile | `compost feedback` |
 | `search-eval.jsonl` | the reader's search queries with the sources each must find; `compost find --eval` | human, agent |
 | `AGENTS.md` | these instructions, refreshed by `compost init` | the tool |
@@ -60,6 +61,7 @@ compost weave [--regroup]    # entities, topic pages, card links, index (sonnet)
 compost lint                 # cards past review_after: keep or archive, unattended; then weave (the bot, Mondays)
 compost status
 compost find <words>         # keyword search (BM25 by prefix, dropped links too); --eval checks search-eval.jsonl
+compost scout [names]        # new links from the sources in compost.toml → scout.jsonl, minus what the base has
 compost sync                 # commit the base, pull --rebase, push (one writing machine at a time)
 ```
 

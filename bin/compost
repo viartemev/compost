@@ -1968,6 +1968,95 @@ def cmd_import_safari(cat: Catalog, args) -> None:
 READ_ONLY = {"status", "due", "report", "find"}
 
 
+# ---------------------------------------------------------------- scout: new links from sources
+# compost.toml lists sources as [[sources]] tables: `type` picks a collector below, `name` (default: the type) tells
+# two sources of one type apart, the rest of the table is the collector's settings. A collector returns candidates:
+# {"url", "title", "text", "published", "signals", "discussion"}. `compost scout` keeps the new ones in scout.jsonl,
+# the top of the funnel: most candidates never reach the reader, so they stay out of the catalog until judged.
+
+SCOUT = ROOT / "scout.jsonl"
+SCOUT_DAYS = 30  # a candidate leaves scout.jsonl after this; no source window reaches that far back
+SIGNAL = {"points": "▲", "comments": "💬"}
+
+
+def source_hn(cfg: dict) -> list[dict]:
+    """Hacker News via Algolia (no key): front-page stories and stories with ≥ min_points of the last `hours`.
+
+    The window overlaps earlier runs on purpose: a story that crosses min_points late is caught on the next run,
+    and scout.jsonl keeps a story from coming twice.
+    """
+    since = int(time.time() - cfg.get("hours", 48) * 3600)
+    hits: dict[str, dict] = {}
+    for tags, filters in (("story,front_page", f"created_at_i>{since}"),
+                          ("story", f"created_at_i>{since},points>={cfg.get('min_points', 50)}")):
+        for page in range(5):
+            q = urllib.parse.urlencode({"tags": tags, "numericFilters": filters, "hitsPerPage": 100, "page": page})
+            data = json.loads(http_get(f"https://hn.algolia.com/api/v1/search?{q}")[0])
+            for h in data["hits"]:
+                hits.setdefault(h["objectID"], h)
+            if page + 1 >= data.get("nbPages", 1):
+                break
+    out = []
+    for oid, h in hits.items():
+        hn = f"https://news.ycombinator.com/item?id={oid}"
+        out.append({"url": h.get("url") or hn, "title": h.get("title") or "", "text": _plain(h.get("story_text") or "")[:1000],
+                    "published": dt.datetime.fromtimestamp(h["created_at_i"], dt.UTC).date().isoformat(),
+                    "signals": {"points": h.get("points") or 0, "comments": h.get("num_comments") or 0},
+                    "discussion": hn})
+    return out
+
+
+SOURCES = {"hn": source_hn}
+
+
+def read_scout() -> dict[str, dict]:
+    return {c["id"]: c for c in map(json.loads, SCOUT.read_text().splitlines())} if SCOUT.exists() else {}
+
+
+def cmd_scout(cat: Catalog, args) -> None:
+    """Collect candidates from the sources in compost.toml into scout.jsonl, minus what the base already has."""
+    sources = [s for s in config().get("sources") or [] if not args.names or s.get("name", s.get("type")) in args.names]
+    if not sources:
+        sys.exit(f"нет источников{' ' + ', '.join(args.names) if args.names else ''}: добавь [[sources]] в {CONFIG.name}")
+    seen = read_scout()
+    for s in sources:
+        name = s.get("name", s.get("type"))
+        if s.get("type") not in SOURCES:
+            print(f"  ✗ {name}: неизвестный type «{s.get('type')}», есть: {', '.join(SOURCES)}")
+            continue
+        try:
+            found = SOURCES[s["type"]](s)
+        except Exception as e:  # noqa: BLE001 - one broken source must not stop the others; the next run retries
+            print(f"  ✗ {name}: {e}")
+            continue
+        new, known, again, run = [], [], 0, set()
+        for c in found:
+            n = normalize(c["url"])
+            if "skip" in n or n["id"] in run:  # two stories of one link come once
+                continue
+            iid = n["id"]
+            run.add(iid)
+            if n["url"] in cat.by_url or iid in cat.items:
+                known.append(cat.items[cat.by_url.get(n["url"], iid)])
+            elif iid in seen:  # seen on an earlier run: only the signals move (points, comments)
+                seen[iid]["signals"] = c["signals"]
+                again += 1
+            else:
+                seen[iid] = {"id": iid, "url": n["url"], "type": n["type"], "source": name, "found": TODAY,
+                             **{k: v for k, v in c.items() if k != "url"}}
+                new.append(seen[iid])
+        print(f"{name}: {len(found)} найдено, {len(new)} новых, {again} уже видели, {len(known)} уже в базе")
+        for c in sorted(new, key=lambda c: -sum(c["signals"].values()))[:args.show]:
+            sig = " ".join(f"{SIGNAL.get(k, k + ' ')}{v}" for k, v in c["signals"].items())
+            print(f"  + {sig:<12} {label(c['title'], 80)}")
+        for it in known:
+            print(f"  = {it['id']:<40} {it.get('verdict') or it['status']}")
+    if args.dry_run:
+        return print("(--dry-run: scout.jsonl не изменён)")
+    cutoff = (dt.date.today() - dt.timedelta(days=SCOUT_DAYS)).isoformat()
+    SCOUT.write_text("".join(json.dumps(c, ensure_ascii=False) + "\n" for c in seen.values() if c["found"] >= cutoff))
+
+
 # ---------------------------------------------------------------- feedback and calibration
 
 
@@ -2176,6 +2265,10 @@ def main() -> None:
     p = sub.add_parser("paste", help="capture a failed item from its text or PDF: compost paste <id> [file], else stdin")
     p.add_argument("id")
     p.add_argument("file", nargs="?")
+    p = sub.add_parser("scout", help="collect new links from the sources in compost.toml into scout.jsonl")
+    p.add_argument("names", nargs="*", help="only these sources (default: all)")
+    p.add_argument("--dry-run", action="store_true", help="show what is new, remember nothing")
+    p.add_argument("--show", type=int, default=15, help="new candidates to list per source")
     sub.add_parser("queue", help="regenerate wiki/queue.md")
     sub.add_parser("status", help="counts by status/type/verdict")
     p = sub.add_parser("find", help="search the base: compost find <words>; --eval checks search-eval.jsonl")
@@ -2197,7 +2290,7 @@ def main() -> None:
     cat = Catalog()
     {"intake": cmd_intake, "pipeline": cmd_pipeline, "capture": cmd_capture, "triage": cmd_triage, "set": cmd_set, "summarize": cmd_summarize, "weave": cmd_weave,
      "due": cmd_due, "refresh": cmd_refresh, "paste": cmd_paste, "keep": cmd_keep, "archive": cmd_archive, "queue": cmd_queue, "status": cmd_status, "report": cmd_report, "find": cmd_find,
-     "import-safari": cmd_import_safari, "sync": cmd_sync, "lint": cmd_lint,
+     "import-safari": cmd_import_safari, "sync": cmd_sync, "lint": cmd_lint, "scout": cmd_scout,
      "feedback": cmd_feedback, "calibrate": cmd_calibrate}[args.cmd](cat, args)
 
 
