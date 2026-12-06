@@ -61,8 +61,8 @@ Dropped links stay in the catalog, so a later profile can bring them back.
 ```sh
 compost intake               # inbox/* → catalog (normalise, dedupe, skip hosts from skip-hosts.txt)
 compost capture              # fetch content → raw/
-compost triage               # claude -p (haiku): verdict, score, topics
-compost summarize            # claude -p (sonnet): source cards → wiki/sources/, final verdict on the full text
+compost triage               # haiku: verdict, score, topics
+compost summarize            # sonnet: source cards → wiki/sources/, final verdict on the full text
 compost weave [--regroup]    # entities, topic pages, card links, index (sonnet)
 compost lint                 # cards past review_after: keep or archive (GitHub by fresh data, the rest by Sonnet)
 compost pipeline             # intake + capture + triage until nothing new
@@ -75,6 +75,19 @@ compost calibrate            # fold feedback into profile.md
 
 GitHub repos archived or without commits for 6 months are dropped by rule before triage. Costs: triage ≈ $0.001 per
 link, a card $0.01–0.2.
+
+## Models
+
+By default every model call runs on Claude Code (`claude -p`): triage on Haiku, the rest on Sonnet. `compost.toml`
+in the base (created by `compost init`, everything commented out) maps a task (`triage`, `summarize`, `weave`, `lint`,
+`calibrate`) to `provider:model`; a provider is Claude Code or any OpenAI-compatible endpoint (OpenRouter, Ollama,
+LM Studio, `mlx_lm.server`, a LiteLLM gateway). API keys stay out of the file: a provider names an environment
+variable, set in the shell or in `~/.config/compost/llm.env`. Answers from other providers are checked against the
+task's JSON Schema and sent back once when they miss. `compost status` prints the routing; `--model provider:model`
+overrides it for one run. The bot's conversations stay on Claude Code: they use its tools and sessions.
+
+A weaker model writes worse cards and topic pages without any error: move `triage` first, and `summarize` or `weave`
+only after comparing a few cards and `compost find --eval`.
 
 ## Telegram bot
 

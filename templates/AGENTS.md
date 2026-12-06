@@ -26,6 +26,7 @@ the prompts `prompts/triage.md`, `prompts/summarize.md`); it works on the base i
 | `wiki/_archive/` | stale source cards | `compost archive` |
 | `profile.md` | reader's interests and calibration examples; triage and summarize read it | human, agent (calibrate) |
 | `skip-hosts.txt` | hosts never captured (e.g. corporate) | human |
+| `compost.toml` | which provider and model run each task (default: Claude Code); no keys | human |
 | `feedback.jsonl` | the reader's corrections (👍/👎 in the bot, answers to the agent); `compost calibrate` folds them into the profile | `compost feedback` |
 | `search-eval.jsonl` | the reader's search queries with the sources each must find; `compost find --eval` | human, agent |
 | `AGENTS.md` | these instructions, refreshed by `compost init` | the tool |
@@ -51,9 +52,9 @@ Verdicts: `read` (worth full time), `summary` (the card is enough), `drop`.
 compost import-safari        # optional: iCloud tabs → inbox/ (needs Full Disk Access)
 compost intake               # inbox/* → catalog (normalise, dedupe, skip corp/junk)
 compost capture [--retry]    # fetch content → raw/ (links inside tweets become new items: run twice)
-compost triage               # claude -p (haiku) verdicts by prompts/triage.md + profile.md
+compost triage               # LLM (haiku) verdicts by prompts/triage.md + profile.md
 compost report               # HTML for human review → `compost set <id> <verdict> ...`
-compost summarize [ids]      # claude -p (sonnet) source cards for read/summary items → wiki/sources/;
+compost summarize [ids]      # LLM (sonnet) source cards for read/summary items → wiki/sources/;
                              # a card missing a required section is retried once, then on the next run
 compost weave [--regroup]    # entities, topic pages, card links, index (sonnet); --regroup re-cuts all topics
 compost lint                 # cards past review_after: keep or archive, unattended; then weave (the bot, Mondays)

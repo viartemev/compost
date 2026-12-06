@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -268,6 +269,129 @@ def claude_p(prompt: str, model: str, system: str, tools: str = "", resume: str 
     if r.returncode != 0:
         raise RuntimeError(f"claude -p: {(r.stderr or r.stdout).strip()[-300:]}")
     return json.loads(r.stdout)
+
+
+# ---------------------------------------------------------------- models: which provider runs which task
+# compost.toml in the base maps a task to "provider:model"; without it every task runs on Claude Code, as before.
+# Providers: "claude" (built in: the claude CLI) and any OpenAI-compatible endpoint (OpenRouter, Ollama, LM Studio,
+# mlx_lm.server, a LiteLLM gateway). API keys come from the environment or ~/.config/compost/llm.env, never the file.
+# The bot's conversations stay on Claude Code: they use its tools and sessions, not one structured call.
+
+CONFIG = ROOT / "compost.toml"
+LLM_ENV = Path.home() / ".config" / "compost" / "llm.env"
+TASKS = {"triage": "claude:haiku", "summarize": "claude:sonnet", "weave": "claude:sonnet", "lint": "claude:sonnet",
+         "calibrate": "claude:sonnet"}
+
+if LLM_ENV.exists():
+    for _line in LLM_ENV.read_text().splitlines():
+        _k, _sep, _v = _line.partition("=")
+        if _sep and not _line.lstrip().startswith("#"):
+            os.environ.setdefault(_k.strip(), _v.strip())
+
+
+def config() -> dict:
+    return tomllib.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+
+
+def route(task: str, model: str | None = None) -> tuple[str, dict, str]:
+    """(provider name, provider config, model) for a task. `model` (a --model flag) overrides compost.toml.
+
+    "provider:model" names a provider from compost.toml; a bare name ("haiku", "sonnet") is a Claude model.
+    Only the first ":" splits, so "ollama:qwen3:8b" is model "qwen3:8b" on provider "ollama".
+    """
+    cfg = config()
+    provs = {"claude": {"type": "claude"}} | (cfg.get("providers") or {})
+    spec = model or (cfg.get("llm") or {}).get(task) or TASKS[task]
+    head, sep, rest = spec.partition(":")
+    if sep and head not in provs:
+        sys.exit(f"{CONFIG.name}: провайдер «{head}» (в «{spec}») не описан в [providers]")
+    name, m = (head, rest) if sep else ("claude", spec)
+    prov = provs[name]
+    if prov.get("type", "openai") == "openai" and not prov.get("base_url"):
+        sys.exit(f"{CONFIG.name}: у провайдера «{name}» нет base_url")
+    return name, prov, m
+
+
+def model_label(task: str, model: str | None = None) -> str:
+    name, _, m = route(task, model)
+    return f"{name}:{m}"
+
+
+def llm(task: str, prompt: str, system: str, schema: dict, model: str | None = None) -> tuple[dict, float]:
+    """One structured call for a task: the JSON object matching schema, and its cost in USD (0 if not reported)."""
+    _, prov, m = route(task, model)
+    if prov.get("type", "openai") == "claude":
+        out = claude_p(prompt, m, system, schema=schema)
+        return out.get("structured_output") or json.loads(out["result"]), out.get("total_cost_usd", 0)
+    return openai_json(prov, m, prompt, system, schema)
+
+
+def openai_json(prov: dict, model: str, prompt: str, system: str, schema: dict,
+                timeout: int = 600) -> tuple[dict, float]:
+    """One call to an OpenAI-compatible /chat/completions whose answer must be JSON matching schema.
+
+    The schema goes in response_format; a server that rejects it gets `json = "prompt"` in its provider config, and
+    the schema goes into the system prompt instead. Either way the answer is checked here, and a wrong one is sent
+    back once with the errors. Cost is the server's `usage.cost` (OpenRouter reports it), else 0.
+    """
+    env = prov.get("api_key_env")
+    key = os.environ.get(env, "") if env else ""
+    if env and not key:
+        raise RuntimeError(f"нет ключа {env}: задай его в окружении или в {LLM_ENV}")
+    in_prompt = prov.get("json") == "prompt"
+    if in_prompt:
+        system += ("\n\nОтветь одним JSON-объектом по этой JSON Schema, без текста до и после:\n"
+                   + json.dumps(schema, ensure_ascii=False))
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+    headers = {"Content-Type": "application/json"} | ({"Authorization": f"Bearer {key}"} if key else {})
+    cost, errs = 0.0, []
+    for _ in range(2):
+        body = {"model": model, "messages": msgs} | (prov.get("extra") or {})
+        if not in_prompt:
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}
+        req = urllib.request.Request(prov["base_url"].rstrip("/") + "/chat/completions",
+                                     data=json.dumps(body).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                res = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"{model}: HTTP {e.code} {e.read()[:300].decode(errors='replace')}") from None
+        cost += float((res.get("usage") or {}).get("cost") or 0)
+        text = res["choices"][0]["message"].get("content") or ""
+        try:
+            data = json.loads(json_text(text))
+            errs = schema_errors(data, schema)
+        except ValueError as e:
+            data, errs = None, [f"не JSON ({e})"]
+        if not errs:
+            return data, cost
+        msgs += [{"role": "assistant", "content": text},
+                 {"role": "user", "content": f"Ответ не прошёл проверку: {'; '.join(errs[:10])}. Верни JSON целиком."}]
+    raise RuntimeError(f"{model}: ответ не по схеме: {'; '.join(errs[:5])}")
+
+
+def json_text(text: str) -> str:
+    """The JSON object in a model's answer: without a reasoning block, code fences or words around it."""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    a, b = text.find("{"), text.rfind("}")
+    if a < 0 or b < a:
+        raise ValueError("нет объекта")
+    return text[a:b + 1]
+
+
+def schema_errors(v, s: dict, at: str = "$") -> list[str]:
+    """How v breaks the parts of JSON Schema compost's schemas use: type, required, enum, properties, items."""
+    t = s.get("type")
+    types = {"object": dict, "array": list, "string": str, "boolean": bool, "integer": int, "number": (int, float)}
+    if t and (not isinstance(v, types[t]) or (t in ("integer", "number") and isinstance(v, bool))):
+        return [f"{at}: нужен {t}"]
+    errs = [f"{at}: {v!r} не из {s['enum']}"] if "enum" in s and v not in s["enum"] else []
+    if t == "object":
+        errs += [f"{at}.{k}: нет поля" for k in s.get("required", []) if k not in v]
+        errs += [e for k, sub in (s.get("properties") or {}).items() if k in v for e in schema_errors(v[k], sub, f"{at}.{k}")]
+    if t == "array":
+        errs += [e for n, x in enumerate(v) for e in schema_errors(x, s.get("items") or {}, f"{at}[{n}]")]
+    return errs
 
 
 # ---------------------------------------------------------------- capture: one function per type
@@ -752,7 +876,7 @@ def cmd_triage(cat: Catalog, args) -> None:
         return
     rubric = (TOOL / "prompts" / "triage.md").read_text()
     profile = (ROOT / "profile.md").read_text()
-    print(f"triage: {len(todo)} шт., батчи по {args.batch}, модель {args.model}")
+    print(f"triage: {len(todo)} шт., батчи по {args.batch}, модель {model_label('triage', args.model)}")
     for n in range(0, len(todo), args.batch):
         batch = todo[n : n + args.batch]
         pack = [{
@@ -763,8 +887,8 @@ def cmd_triage(cat: Catalog, args) -> None:
         prompt = (f"{rubric}\n\n# Профиль читателя\n\n{profile}\n\n# Сегодня\n\n{TODAY}\n\n"
                   f"# Уже существующие темы (переиспользуй, если подходят)\n\n{topics_brief(cat)}\n\n"
                   f"# Элементы ({len(pack)})\n\n```json\n{json.dumps(pack, ensure_ascii=False, indent=1)}\n```")
-        res = claude_p(prompt, args.model, "Ты сортируешь отложенные ссылки читателя по рубрике.", schema=TRIAGE_SCHEMA)
-        verdicts = (res.get("structured_output") or json.loads(res["result"]))["items"]
+        res, cost = llm("triage", prompt, "Ты сортируешь отложенные ссылки читателя по рубрике.", TRIAGE_SCHEMA, args.model)
+        verdicts = res["items"]
         got = 0
         for v in verdicts:
             it = cat.items.get(v["id"])
@@ -799,7 +923,7 @@ def cmd_triage(cat: Catalog, args) -> None:
             refresh_card_meta(it)
             got += 1
         cat.save()
-        print(f"  батч {n // args.batch + 1}: {got}/{len(batch)} ✓  (${res.get('total_cost_usd', 0):.3f})")
+        print(f"  батч {n // args.batch + 1}: {got}/{len(batch)} ✓  (${cost:.3f})")
 
 
 def cmd_set(cat: Catalog, args) -> None:
@@ -897,7 +1021,7 @@ def cmd_summarize(cat: Catalog, args) -> None:
         return
     rubric = (TOOL / "prompts" / "summarize.md").read_text()
     profile = (ROOT / "profile.md").read_text()
-    print(f"summarize: {len(todo)} шт., модель {args.model}")
+    print(f"summarize: {len(todo)} шт., модель {model_label('summarize', args.model)}")
 
     def one(it: dict) -> None:
         vid = it["id"][3:] if it["type"] == "youtube" else None
@@ -915,9 +1039,9 @@ def cmd_summarize(cat: Catalog, args) -> None:
         try:
             cost = 0.0
             for attempt in range(2):  # the model now and then leaves out a required section: ask once more
-                out = claude_p(prompt, args.model, "Ты пишешь конспекты источников для личной базы знаний.", schema=SUMMARY_SCHEMA)
-                cost += out.get("total_cost_usd", 0)
-                res = out["structured_output"]
+                res, c = llm("summarize", prompt, "Ты пишешь конспекты источников для личной базы знаний.", SUMMARY_SCHEMA,
+                             args.model)
+                cost += c
                 gaps = card_gaps(it, res["card"], it["verdict"] if it.get("override") else res["verdict"])
                 if not gaps or (res["verdict"] == "drop" and not it.get("override")):
                     break
@@ -1109,12 +1233,11 @@ def extract_entities(cat: Catalog, todo: list[dict], reg: dict, model: str) -> f
         prompt = (f"{rubric}\n\n# Реестр сущностей (slug | название | тип | другие названия)\n\n{known}\n\n"
                   "# Конспекты\n\n" + "\n\n".join(f"## id: {i['id']}\n\n{card_text(i)}" for i in batch))
         try:
-            out = claude_p(prompt, model, "Ты ведёшь реестр сущностей личной базы знаний.", schema=ENTITY_SCHEMA)
+            res, c = llm("weave", prompt, "Ты ведёшь реестр сущностей личной базы знаний.", ENTITY_SCHEMA, model)
         except Exception as e:  # noqa: BLE001 - these cards stay without entities, the next run retries
             print(f"  ✗ сущности, пачка {n // ENTITY_BATCH + 1}: {e}")
             continue
-        cost += out.get("total_cost_usd", 0)
-        res = out["structured_output"]
+        cost += c
         names = {_key(x): s for s, e in reg.items() for x in (s, e["name"], *e["aliases"])}
         remap, added = {}, 0
         for e in res["new"]:
@@ -1144,7 +1267,7 @@ def extract_entities(cat: Catalog, todo: list[dict], reg: dict, model: str) -> f
         ENTITIES.write_text(json.dumps(reg, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
         cat.save()
         print(f"  сущности: пачка {n // ENTITY_BATCH + 1}/{-(-len(todo) // ENTITY_BATCH)}, +{added} новых, "
-              f"${out.get('total_cost_usd', 0):.3f}")
+              f"${c:.3f}")
     return cost
 
 
@@ -1173,8 +1296,7 @@ def clean_entities(cat: Catalog, cards: list[dict], reg: dict, model: str) -> tu
                      + ("" if e.get("checked") else " [new]") for s, e in sorted(reg.items()))
     prompt = ((TOOL / "prompts" / "entities-clean.md").read_text()
               + f"\n\n# Реестр ({len(reg)})\n\n{rows}")
-    out = claude_p(prompt, model, "Ты ведёшь реестр сущностей личной базы знаний.", schema=CLEAN_SCHEMA)
-    res = out["structured_output"]
+    res, cost = llm("weave", prompt, "Ты ведёшь реестр сущностей личной базы знаний.", CLEAN_SCHEMA, model)
     new = {s for s, e in reg.items() if not e.get("checked")}
     moved: dict[str, str | None] = {}
     for g in res["merge"]:
@@ -1217,8 +1339,8 @@ def clean_entities(cat: Catalog, cards: list[dict], reg: dict, model: str) -> tu
     ENTITIES.write_text(json.dumps(reg, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
     cat.save()
     print(f"  реестр: склеено {sum(1 for v in moved.values() if v)}, удалено {sum(1 for v in moved.values() if v is None)}, "
-          f"${out.get('total_cost_usd', 0):.3f}")
-    return moved, out.get("total_cost_usd", 0)
+          f"${cost:.3f}")
+    return moved, cost
 
 
 def regroup(cat: Catalog, cards: list[dict], model: str) -> tuple[dict, float]:
@@ -1233,18 +1355,16 @@ def regroup(cat: Catalog, cards: list[dict], model: str) -> tuple[dict, float]:
               f"в каждой от 3 до {TOPIC_MAX} конспектов, считая те, где тема вторая.\n\n# Профиль читателя\n\n{(ROOT / 'profile.md').read_text()}"
               f"\n\n# Конспекты ({len(cards)})\n\n" + "\n".join(lines))
     system = "Ты проектируешь структуру личной базы знаний."
-    out = claude_p(prompt, model, system, schema=REGROUP_SCHEMA)
-    res, cost = out["structured_output"], out.get("total_cost_usd", 0)
+    res, cost = llm("weave", prompt, system, REGROUP_SCHEMA, model)
     big = [(t, n) for t, n in regroup_sizes(res).most_common() if n > TOPIC_MAX]
     if big:  # the model keeps the core interests in a few wide topics: one more pass that names them
         print(f"  темы больше {TOPIC_MAX}: {', '.join(f'{t} ({n})' for t, n in big)}; прошу разбить")
-        retry = claude_p(prompt + "\n\n# Твой прошлый ответ\n\n" + json.dumps(res, ensure_ascii=False)
-                         + f"\n\nВ этих темах больше {TOPIC_MAX} конспектов, считая те, где тема вторая: "
-                         + ", ".join(f"{t} ({n})" for t, n in big)
-                         + ". Разбей каждую на 2–3 темы по смыслу; остальные темы оставь как есть.",
-                         model, system, schema=REGROUP_SCHEMA)
-        cost += retry.get("total_cost_usd", 0)
-        again = retry["structured_output"]
+        again, c = llm("weave", prompt + "\n\n# Твой прошлый ответ\n\n" + json.dumps(res, ensure_ascii=False)
+                       + f"\n\nВ этих темах больше {TOPIC_MAX} конспектов, считая те, где тема вторая: "
+                       + ", ".join(f"{t} ({n})" for t, n in big)
+                       + ". Разбей каждую на 2–3 темы по смыслу; остальные темы оставь как есть.",
+                       system, REGROUP_SCHEMA, model)
+        cost += c
         if sum(n for n in regroup_sizes(again).values() if n > TOPIC_MAX) < sum(n for _, n in big):
             res = again
     topics = {slug(t["slug"]): {"title": t["title"].strip(), "about": t["about"].strip()} for t in res["topics"]}
@@ -1281,9 +1401,8 @@ def write_topic(t: str, meta: dict, cards: list[dict], reg: dict, paged: set, to
               + "\n\n".join(f"## [[sources/{i['id']}]] · {i['verdict']} {i.get('score')}/10\n\n{card_text(i)}" for i in cards))
     cost = 0.0
     for attempt in range(2):  # now and then the model returns only the overview paragraphs: no ideas, no citations
-        out = claude_p(prompt, model, "Ты пишешь обзорные страницы тем личной базы знаний.", schema=TOPIC_SCHEMA)
-        cost += out.get("total_cost_usd", 0)
-        res = out["structured_output"]
+        res, c = llm("weave", prompt, "Ты пишешь обзорные страницы тем личной базы знаний.", TOPIC_SCHEMA, model)
+        cost += c
         body = re.sub(r"^\s*#\s.*\n", "", res["page"].strip() + "\n").strip().split("\n## Источники\n", 1)[0].strip()
         if not thin(body, len(cards)):
             break
@@ -1432,7 +1551,7 @@ def cmd_weave(cat: Catalog, args) -> None:
     reg = json.loads(ENTITIES.read_text()) if ENTITIES.exists() else {}
     cost = 0.0
     if todo := [i for i in cards if "entities" not in i]:
-        print(f"weave: сущности для {len(todo)} конспектов, модель {args.model}")
+        print(f"weave: сущности для {len(todo)} конспектов, модель {model_label('weave', args.model)}")
         cost += extract_entities(cat, todo, reg, args.model)
     old_names = {s: note_name(e["name"]) for s, e in reg.items()}  # pages the cleanup may rename or merge away
     moved: dict = {}
@@ -1743,9 +1862,9 @@ def cmd_lint(cat: Catalog, args) -> None:
                           + ("\n".join(f"- {label(c.get('title') or '')} ({c.get('ingested')}) — {tldr(c)}" for c in newer[:15]) or "—"))
         prompt = ((TOOL / "prompts" / "lint.md").read_text() + f"\n\n# Профиль читателя\n\n{(ROOT / 'profile.md').read_text()}"
                   f"\n\n# Сегодня\n\n{TODAY}\n\n# Конспекты ({len(batch)})\n\n" + "\n\n".join(blocks))
-        out = claude_p(prompt, args.model, "Ты пересматриваешь личную базу знаний читателя.", schema=LINT_SCHEMA)
-        cost += out.get("total_cost_usd", 0)
-        for v in out["structured_output"]["items"]:
+        res, c = llm("lint", prompt, "Ты пересматриваешь личную базу знаний читателя.", LINT_SCHEMA, args.model)
+        cost += c
+        for v in res["items"]:
             it = cat.items.get(v["id"])
             if it in batch:
                 (keep if v["keep"] else drop).append((it, v["reason"]))
@@ -1805,6 +1924,7 @@ def cmd_status(cat: Catalog, args) -> None:
     # a reason names its target ("страница продукта → gh-x", "dead: HTTP 404"): count by the kind only
     print(f"пропуски: {count(lambda i: re.split(r'[:→]', i.get('reason') or '')[0].strip() if i['status'] == 'skipped' else None)}")
     print(f"ошибки:   {count(lambda i: (i.get('error') or '')[:50] if i['status'] == 'failed' else None)}")
+    print(f"модели:   {', '.join(f'{t} {model_label(t)}' for t in TASKS)}")
 
 
 def cmd_report(cat: Catalog, args) -> None:
@@ -1943,15 +2063,14 @@ def cmd_calibrate(cat: Catalog, args) -> None:
                          f"читатель: {r['answer']}.{why}")
     prompt = ((TOOL / "prompts" / "calibrate.md").read_text() + "\n\n# Текущий профиль\n\n"
               + (ROOT / "profile.md").read_text() + "\n\n# Поправки читателя\n\n" + "\n".join(lines))
-    res = claude_p(prompt, "sonnet", "Ты редактируешь профиль читателя по его поправкам.", schema=CALIBRATE_SCHEMA)
-    out = res["structured_output"]
+    out, cost = llm("calibrate", prompt, "Ты редактируешь профиль читателя по его поправкам.", CALIBRATE_SCHEMA)
     (ROOT / "profile.md").write_text(out["profile"].strip() + "\n")
     for r in todo:
         r["applied"] = TODAY
     for r in rows:  # "ok" without a reason teaches nothing new; mark it too so it is not re-read
         r.setdefault("applied", TODAY)
     FEEDBACK.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
-    print(f"профиль обновлён по {len(todo)} поправкам (${res.get('total_cost_usd', 0):.3f}):")
+    print(f"профиль обновлён по {len(todo)} поправкам (${cost:.3f}):")
     for c in out["changes"]:
         print(f"  - {c}")
 
@@ -1966,7 +2085,7 @@ def cmd_init(args) -> None:
     if not agents.exists() or agents.read_text() != (tpl / "AGENTS.md").read_text():
         print(f"  {'~' if agents.exists() else '+'} AGENTS.md")
         shutil.copy(tpl / "AGENTS.md", agents)
-    for src, dst in (("profile.md", "profile.md"), ("skip-hosts.txt", "skip-hosts.txt"),
+    for src, dst in (("profile.md", "profile.md"), ("skip-hosts.txt", "skip-hosts.txt"), ("compost.toml", "compost.toml"),
                      ("gitignore", ".gitignore"), ("index.md", "wiki/index.md")):
         if not (base / dst).exists():
             shutil.copy(tpl / src, base / dst)
@@ -2023,34 +2142,34 @@ def main() -> None:
     p.add_argument("kind", choices=["item", "check", "topic", "why"])
     p.add_argument("target")
     p.add_argument("rest", nargs="+")
-    sub.add_parser("calibrate", help="fold feedback into profile.md (Sonnet)")
+    sub.add_parser("calibrate", help="fold feedback into profile.md")
     sub.add_parser("intake", help="inbox/* → catalog (extract, normalise, dedupe URLs)")
     p = sub.add_parser("pipeline", help="intake, then capture + triage until nothing new")
-    p.set_defaults(retry=False, type=None, limit=None, workers=8, batch=25, model="haiku", again=False, ids=[])
+    p.set_defaults(retry=False, type=None, limit=None, workers=8, batch=25, model=None, again=False, ids=[])
     p = sub.add_parser("capture", help="download content of new items into raw/")
     p.add_argument("--retry", action="store_true", help="also retry failed items")
     p.add_argument("--type", choices=["article", "github", "youtube", "x"])
     p.add_argument("--limit", type=int)
     p.add_argument("--workers", type=int, default=8)
-    p = sub.add_parser("triage", help="LLM verdicts for captured items (claude -p)")
+    p = sub.add_parser("triage", help="LLM verdicts for captured items")
     p.add_argument("--batch", type=int, default=25)
     p.add_argument("--limit", type=int)
-    p.add_argument("--model", default="haiku")
+    p.add_argument("--model", help="provider:model or a Claude model; default: compost.toml, else Claude")
     p.add_argument("--again", action="store_true", help="re-score already triaged items (not manual verdicts)")
     p.add_argument("ids", nargs="*", help="with --again: only these")
     p = sub.add_parser("set", help="manual verdicts: compost set <id> <verdict>, or lines on stdin")
     p.add_argument("pairs", nargs="*")
-    p = sub.add_parser("summarize", help="write source cards (конспекты) for kept items: claude -p")
+    p = sub.add_parser("summarize", help="write source cards (конспекты) for kept items")
     p.add_argument("ids", nargs="*", help="only these (default: all triaged read/summary)")
-    p.add_argument("--model", default="sonnet")
+    p.add_argument("--model", help="provider:model or a Claude model; default: compost.toml, else Claude")
     p.add_argument("--force", action="store_true", help="rewrite existing cards too (prompt changes)")
-    p = sub.add_parser("weave", help="entities, topic pages, links and index across the cards (Sonnet)")
-    p.add_argument("--model", default="sonnet")
+    p = sub.add_parser("weave", help="entities, topic pages, links and index across the cards")
+    p.add_argument("--model", help="provider:model or a Claude model; default: compost.toml, else Claude")
     p.add_argument("--regroup", action="store_true", help="re-cut the topics of the whole base first")
     p.add_argument("--all", action="store_true", help="rewrite every topic page, not only the changed ones")
     sub.add_parser("due", help="kept items past review_after (weekly lint)")
     p = sub.add_parser("lint", help="keep or archive the cards past review_after, unattended; then weave")
-    p.add_argument("--model", default="sonnet")
+    p.add_argument("--model", help="provider:model or a Claude model; default: compost.toml, else Claude")
     for name, h in (("refresh", "re-capture, keep state"), ("keep", "still relevant: extend review_after"),
                     ("archive", "stale: move source page to wiki/_archive")):
         sub.add_parser(name, help=h).add_argument("ids", nargs="+")

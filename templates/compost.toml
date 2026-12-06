@@ -1,0 +1,26 @@
+# Which model runs which task. Without this file (or with everything commented out) every task runs on
+# Claude Code: triage on haiku, the rest on sonnet. A value is "provider:model"; a bare name is a Claude model.
+# `--model` on a command overrides it for one run. `compost status` shows what is in effect.
+# Keys never go here: a provider names an environment variable, set in the shell or ~/.config/compost/llm.env.
+
+[llm]
+# triage = "claude:haiku"
+# summarize = "claude:sonnet"
+# weave = "claude:sonnet"      # entities, topic pages, regroup
+# lint = "claude:sonnet"
+# calibrate = "claude:sonnet"
+
+# Any OpenAI-compatible /chat/completions endpoint. The answer must follow a JSON Schema: the schema goes in
+# response_format; for a server that rejects it, set json = "prompt" and the schema goes into the prompt instead.
+# `extra` is merged into every request body as is.
+
+# [providers.openrouter]
+# base_url = "https://openrouter.ai/api/v1"
+# api_key_env = "OPENROUTER_API_KEY"
+# extra = { usage = { include = true } }   # report the cost of each call
+
+# [providers.ollama]
+# base_url = "http://localhost:11434/v1"   # no key
+
+# [providers.lmstudio]
+# base_url = "http://localhost:1234/v1"
