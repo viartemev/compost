@@ -38,6 +38,8 @@ Verdicts: `read` (worth full time), `summary` (the card is enough), `drop`.
 
 - Never edit `catalog.jsonl` by hand or with ad-hoc scripts; use `compost` subcommands.
 - Never edit `raw/`. If a capture is wrong, fix the extractor and `compost refresh <id>`.
+  A page that can't be fetched (paywall, login, JS-only) is captured from the reader's text or PDF:
+  `compost paste <id> [file]` (the bot does it when the reader answers a failed card with one).
 - Wiki prose is in **Russian**. Source titles stay in the original language. Slugs, ids, code: English.
 - Links are Obsidian wikilinks: `[[sources/<id>]]`, `[[topics/<slug>]]`.
 - Hosts in `skip-hosts.txt` are skipped at intake; never ingest them from anywhere.

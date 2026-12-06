@@ -45,6 +45,7 @@ FEEDBACK = ROOT / "feedback.jsonl"  # the reader's corrections; `compost calibra
 TODAY = dt.date.today().isoformat()
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 MAX_BODY = 120_000  # chars kept in raw/ per item
+MIN_PASTE = 200  # chars of pasted content: less is a teaser or a stray reply, not the source
 EXCERPT = 3_000  # chars of body shown to triage
 
 # ---------------------------------------------------------------- catalog
@@ -300,7 +301,12 @@ def capture_github(it: dict) -> tuple[str, dict, str]:
     if rel:
         meta["release"] = f"{rel['tag_name']} ({rel['published_at'][:10]})"
     body = []
-    if deep[:1] == ["blob"] and len(deep) >= 3:
+    if deep[:1] == ["blob"] and len(deep) >= 3 and deep[-1].lower().endswith(".pdf"):  # binary: gh api output is text
+        path = "/".join(deep[2:])
+        data = http_get(f"https://raw.githubusercontent.com/{owner}/{repo}/{deep[1]}/{path}", timeout=60)[0]
+        body.append(f"## File: {path}\n\n{pdf_text(data)}")
+        meta["format"] = "pdf"
+    elif deep[:1] == ["blob"] and len(deep) >= 3:
         f = gh_api(f"repos/{owner}/{repo}/contents/{'/'.join(deep[2:])}?ref={deep[1]}", raw=True)
         if f:
             body.append(f"## File: {'/'.join(deep[2:])}\n\n{f}")
@@ -1622,9 +1628,31 @@ def cmd_refresh(cat: Catalog, args) -> None:
         it = cat.items[iid]
         prev = it["status"]
         capture_one(cat, it)
-        if it["status"] == "captured":
+        if it["status"] == "captured" and prev not in ("new", "failed"):  # a first good capture goes on to triage
             it["status"] = prev
     cat.save()
+
+
+def cmd_paste(cat: Catalog, args) -> None:
+    """Capture an item from its content supplied by the reader (text or PDF), when the page can't be fetched:
+    paywall, login wall, JS-only page. Then triage and summarize take it as any other capture."""
+    it = cat.items.get(args.id)
+    if not it:
+        sys.exit(f"нет записи {args.id}")
+    if it["status"] not in ("new", "failed"):
+        sys.exit(f"{args.id} уже скачан ({it['status']}): compost refresh {args.id}")
+    data = Path(args.file).read_bytes() if args.file else sys.stdin.buffer.read()
+    pdf = data[:5] == b"%PDF-"
+    body = (pdf_text(data) if pdf else data.decode("utf-8", "replace")).strip()
+    if len(body) < MIN_PASTE:
+        sys.exit(f"слишком мало текста: {len(body)} символов, нужно от {MIN_PASTE}")
+    title = it.get("title") or next(ln.strip() for ln in body.splitlines() if ln.strip())[:200]
+    meta = {"pasted": True} | ({"format": "pdf"} if pdf else {})
+    path = write_raw(it, title, meta, body)
+    it.update(status="captured", title=title, meta=meta, raw=str(path.relative_to(ROOT)), chars=len(body), captured=TODAY)
+    it.pop("error", None)
+    cat.save()
+    print(f"  ✓ {it['id']:<40} {title[:70]} ({len(body)} символов)")
 
 
 def cmd_keep(cat: Catalog, args) -> None:
@@ -1774,7 +1802,8 @@ def cmd_status(cat: Catalog, args) -> None:
     print(f"статус:   {count(lambda i: i['status'])}")
     print(f"тип:      {count(lambda i: i['type'])}")
     print(f"вердикт:  {count(lambda i: i.get('verdict'))}")
-    print(f"пропуски: {count(lambda i: (i.get('reason') or '').split(':')[0] if i['status'] == 'skipped' else None)}")
+    # a reason names its target ("страница продукта → gh-x", "dead: HTTP 404"): count by the kind only
+    print(f"пропуски: {count(lambda i: re.split(r'[:→]', i.get('reason') or '')[0].strip() if i['status'] == 'skipped' else None)}")
     print(f"ошибки:   {count(lambda i: (i.get('error') or '')[:50] if i['status'] == 'failed' else None)}")
 
 
@@ -2025,6 +2054,9 @@ def main() -> None:
     for name, h in (("refresh", "re-capture, keep state"), ("keep", "still relevant: extend review_after"),
                     ("archive", "stale: move source page to wiki/_archive")):
         sub.add_parser(name, help=h).add_argument("ids", nargs="+")
+    p = sub.add_parser("paste", help="capture a failed item from its text or PDF: compost paste <id> [file], else stdin")
+    p.add_argument("id")
+    p.add_argument("file", nargs="?")
     sub.add_parser("queue", help="regenerate wiki/queue.md")
     sub.add_parser("status", help="counts by status/type/verdict")
     p = sub.add_parser("find", help="search the base: compost find <words>; --eval checks search-eval.jsonl")
@@ -2045,7 +2077,7 @@ def main() -> None:
         fcntl.flock(lock, fcntl.LOCK_EX)
     cat = Catalog()
     {"intake": cmd_intake, "pipeline": cmd_pipeline, "capture": cmd_capture, "triage": cmd_triage, "set": cmd_set, "summarize": cmd_summarize, "weave": cmd_weave,
-     "due": cmd_due, "refresh": cmd_refresh, "keep": cmd_keep, "archive": cmd_archive, "queue": cmd_queue, "status": cmd_status, "report": cmd_report, "find": cmd_find,
+     "due": cmd_due, "refresh": cmd_refresh, "paste": cmd_paste, "keep": cmd_keep, "archive": cmd_archive, "queue": cmd_queue, "status": cmd_status, "report": cmd_report, "find": cmd_find,
      "import-safari": cmd_import_safari, "sync": cmd_sync, "lint": cmd_lint,
      "feedback": cmd_feedback, "calibrate": cmd_calibrate}[args.cmd](cat, args)
 

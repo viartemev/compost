@@ -7,6 +7,7 @@
 
 - a message with links  -> inbox/ -> (30 s debounce) intake, capture, triage, summarize -> a card with the конспект
 - a reply to a card     -> conversation about that source, full text in context; replies continue the session
+- a reply to a failed card with a PDF or the text -> compost paste, triage, summarize -> the card
 - plain text, no links  -> question to the whole wiki (agentic search over wiki/ and raw/)
 - /find words           -> instant keyword search (BM25, dropped links too); /s_<key> opens a card
 - 👍/👎 under a card      -> feedback for calibration; 👍 on a dropped link writes its конспект
@@ -29,6 +30,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -201,7 +203,8 @@ def card(it: dict) -> tuple[str, list | None]:
     if it["status"] == "skipped":
         return f"{head}\n{sub}\n⏭ Пропущено: {e(it.get('reason', ''))}", None
     if it["status"] == "failed":
-        return f"{head}\n{sub}\n⚠️ Не скачалось: {e(it.get('error', ''))}\nПовторю при следующем прогоне.", None
+        return (f"{head}\n{sub}\n⚠️ Не скачалось: {e(it.get('error', ''))}\n"
+                f"<i>Ответь на эту карточку PDF или текстом источника (длинный текст — файлом .txt), сделаю конспект</i>"), None
     if not it.get("verdict"):
         return f"{head}\n{sub}\n⏳ {it['status']}", None
     if it["status"] == "archived":
@@ -336,6 +339,35 @@ def override(cq: dict, vote: str, short: str) -> None:
         send(chat, text, mid, buttons, id=it["id"])
 
 
+def tg_file(file_id: str) -> bytes:
+    path = tg("getFile", file_id=file_id)["file_path"]
+    try:
+        with urllib.request.urlopen(f"https://api.telegram.org/file/bot{os.environ['TELEGRAM_BOT_TOKEN']}/{path}",
+                                    timeout=60) as r:
+            return r.read()
+    except OSError as e:  # message only: the URL contains the token
+        raise RuntimeError(f"getFile: {type(e).__name__}: {getattr(e, 'reason', e)}") from None
+
+
+def paste(chat: int, mid: int, iid: str, text: str, file_id: str | None) -> None:
+    """The reader sent the content of a link that could not be fetched: capture from it, then the usual card."""
+    tg("setMessageReaction", chat_id=chat, message_id=mid, reaction=[{"type": "emoji", "emoji": "👀"}])
+    fd, tmp = tempfile.mkstemp(prefix="compost-paste-")
+    try:
+        with open(fd, "wb") as f:
+            f.write(tg_file(file_id) if file_id else text.encode())
+        compost_cmd("paste", iid, tmp)
+        compost_cmd("triage")
+        compost_cmd("summarize", iid)  # skipped inside if triage dropped it
+    except RuntimeError as e:
+        send(chat, f"⚠️ {html.escape(str(e))}", mid)
+        return
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    log(f"paste {iid}: {'file' if file_id else 'text'}")
+    send_card(chat, compost.Catalog().items[iid], mid)
+
+
 def converse(chat: int, mid: int, question: str, ctx: dict) -> None:
     """Item conversation (ctx has id) or a wiki question (no id); ctx.session continues an earlier exchange."""
     tg("sendChatAction", chat_id=chat, action="typing")
@@ -376,6 +408,7 @@ HELP = ("<b>Как пользоваться</b>\n\n"
         "через ~минуту пришлю вердикт и конспект. 👍 — оставить в базе (сделаю конспект, если его нет), 👎 — в мусор.\n"
         "💬 <b>Ответ на карточку</b> — обсудим этот источник, у меня будет его полный текст. Отвечай на мои ответы, "
         "чтобы продолжить разговор.\n"
+        "⚠️ <b>Не скачалось</b> (пейволл, логин) — ответь на карточку PDF или текстом источника, сделаю конспект.\n"
         "❓ <b>Вопрос текстом</b> без ссылки — отвечу по всей базе.\n\n"
         "/find слова — быстрый поиск по базе\n/weave — собрать новые конспекты в темы и связи\n/status — состояние базы\n\n"
         "Каждую ночь база сохраняется в git, по понедельникам устаревшее уходит в архив.")
@@ -388,6 +421,20 @@ def urls_of(msg: dict) -> list[str]:
         if ent["type"] == "text_link" and ent["url"] not in urls:
             urls.append(ent["url"])
     return urls
+
+
+PASTE_HINT = ("Источник не скачался, обсуждать пока нечего. Пришли ответом на карточку PDF (до 20 МБ) или его текст "
+              f"от {compost.MIN_PASTE} символов; длинный текст — файлом .txt.")
+
+
+def pasted(msg: dict) -> tuple[str, str | None] | None:
+    """The source's content in a reply to a failed card: (text, None) or ("", file_id); None if there is none."""
+    if doc := msg.get("document"):
+        mime, name = doc.get("mime_type") or "", (doc.get("file_name") or "").lower()
+        usable = mime == "application/pdf" or mime.startswith("text/") or name.endswith((".pdf", ".txt", ".md"))
+        return ("", doc["file_id"]) if usable and doc.get("file_size", 0) <= 20_000_000 else None  # getFile cap
+    text = (msg.get("text") or "").strip()
+    return (text, None) if len(text) >= compost.MIN_PASTE else None
 
 
 def reply_context(msg: dict) -> dict | None:
@@ -432,6 +479,13 @@ def on_message(msg: dict, pending: list, chat_pool: ThreadPoolExecutor, work_poo
         return False
 
     if (ctx := reply_context(msg)) is not None:
+        it = compost.Catalog().items.get(ctx.get("id") or "")
+        if it and it["status"] == "failed":  # nothing to discuss yet: the reply is meant to carry the source itself
+            if content := pasted(msg):
+                work_pool.submit(job, paste, chat, mid, it["id"], *content)
+            else:
+                send(chat, PASTE_HINT, mid)
+            return False
         if not text:
             send(chat, "Напиши вопрос текстом", mid)
             return False
