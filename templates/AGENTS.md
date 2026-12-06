@@ -61,7 +61,8 @@ compost weave [--regroup]    # entities, topic pages, card links, index (sonnet)
 compost lint                 # cards past review_after: keep or archive, unattended; then weave (the bot, Mondays)
 compost status
 compost find <words>         # keyword search (BM25 by prefix, dropped links too); --eval checks search-eval.jsonl
-compost scout [names]        # new links from the sources in compost.toml → scout.jsonl, minus what the base has
+compost scout [names]        # new links from the sources in compost.toml → scout.jsonl (scored), minus what the base has
+compost digest               # today's best scout candidates → catalog (pending), captured and triaged; the bot sends them
 compost sync                 # commit the base, pull --rebase, push (one writing machine at a time)
 ```
 
@@ -72,7 +73,10 @@ and after 30 s of quiet runs intake → capture → triage → summarize and rep
 link; 👍 under a card keeps it and writes its card, 👎 drops it (both via `compost feedback`). A reply to a
 card starts a conversation about that source (full raw text in context, `claude --resume` for follow-ups); plain
 text without links is a question to the whole wiki; `/find` is keyword search; `/weave` runs `compost weave` and
-`compost sync`. Every night the bot runs `compost sync`, on Mondays `compost lint` first (see Lint).
+`compost sync`. Every night the bot runs `compost sync`, on Mondays `compost lint` first (see Lint). Every morning,
+when `compost.toml` has `[[sources]]`, it runs `compost scout` and `compost digest` and sends one digest message with a
+👍/👎 pair per link (`/digest` runs it now): links the base found itself. They are *pending* in the catalog (field
+`scout`): no card and no bulk `summarize` until the reader's 👍; 👎 or no answer keeps them out of the wiki.
 Config: `~/.config/compost/bot.env` (never in the repo). `compost-bot install` sets up a launchd agent;
 log: `~/Library/Logs/compost-bot.log`. The bot does not ingest: wiki pages are written by an agent (below).
 

@@ -13,6 +13,8 @@
 - 👍/👎 under a card      -> feedback for calibration; 👍 on a dropped link writes its конспект
 - /weave                 -> topic pages, entities, links across the cards (compost weave), then sync
 - every night            -> compost sync (the base off this machine); on Mondays compost lint first, with a report
+- every morning          -> digest: links the base found itself (compost scout, compost digest), one message;
+                            👍 writes the card and sends it, 👎 or no answer keeps it out. /digest runs it now
 Only TELEGRAM_OWNER_ID is served. Config: ~/.config/compost/bot.env (TELEGRAM_BOT_TOKEN, TELEGRAM_OWNER_ID).
 
   compost-bot            run (long polling) for the base in $COMPOST_HOME (default ~/compost)
@@ -46,6 +48,7 @@ DEBOUNCE = 30  # seconds of quiet before processing, so a burst of shares become
 CHAT_MODEL = "sonnet"
 LIMIT = 3900  # Telegram caps a message at 4096 chars
 NIGHTLY_HOUR = 4  # local time of the daily sync; Monday's run also lints
+DIGEST_HOUR = 9  # local time of the morning digest, when compost.toml has [[sources]]
 
 _loader = importlib.machinery.SourceFileLoader("compost", str(COMPOST))
 _spec = importlib.util.spec_from_loader("compost", _loader)
@@ -117,7 +120,8 @@ def chunks(text: str) -> list[str]:
     return out + [cur] if cur else out
 
 
-def send(chat: int, text: str, reply_to: int | None = None, buttons: list | None = None, **ctx) -> dict:
+def send(chat: int, text: str, reply_to: int | None = None, buttons: list | None = None, rows: list | None = None,
+         **ctx) -> dict:
     """Send (splitting long text); remember the context of every sent part so replies to it work."""
     parts = chunks(text) or ["…"]
     msg = {}
@@ -125,8 +129,8 @@ def send(chat: int, text: str, reply_to: int | None = None, buttons: list | None
         p = {"chat_id": chat, "text": part, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}}
         if reply_to and n == 0:
             p["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
-        if buttons and n == len(parts) - 1:
-            p["reply_markup"] = {"inline_keyboard": [buttons]}
+        if (buttons or rows) and n == len(parts) - 1:
+            p["reply_markup"] = {"inline_keyboard": rows or [buttons]}
         msg = tg("sendMessage", **p)
         if ctx:
             remember(msg["message_id"], **ctx)
@@ -267,6 +271,70 @@ def nightly(chat: int, lint: bool) -> None:
 
 
 
+def digest_text(items: list[dict], new_today: int) -> str:
+    e = html.escape
+    out = [f"<b>Дайджест</b> · {len(items)} из {new_today} новых в лентах"]
+    for n, it in enumerate(items, 1):
+        s = it.get("scout") or {}
+        bits = [" ".join(f"{compost.SIGNAL.get(k, k + ' ')}{v}" for k, v in (s.get("signals") or {}).items())]
+        if s.get("discussion"):
+            bits.append(f'<a href="{e(s["discussion"])}">обсуждение</a>')
+        out.append(f'\n{n}. <b><a href="{e(it["url"])}">{e((it.get("title") or it["url"])[:150])}</a></b> · '
+                   + " · ".join(b for b in bits if b))
+        if it.get("gist"):
+            out.append(e(it["gist"]))
+        if s.get("why"):
+            out.append(f"<i>{e(s['why'])}</i>")
+    return "\n".join(out)
+
+
+def morning(chat: int, asked: bool = False) -> None:
+    """The digest: what the sources brought and the profile rates, one message, a 👍/👎 pair per link.
+
+    Nothing worth showing: no message, unless the reader asked for it with /digest.
+    """
+    try:
+        compost_cmd("scout")
+        res = json.loads(compost_cmd("digest", "--json", timeout=3600))
+    except Exception as e:  # noqa: BLE001 - nobody watches the log in the morning: say it in the chat
+        log("digest error:", e)
+        send(chat, f"⚠️ Дайджест не собрался: {html.escape(str(e))}")
+        return
+    cat = compost.Catalog()
+    items = [cat.items[i] for i in res["ids"] if i in cat.items]
+    log(f"digest: {len(items)} of {res['new_today']} new")
+    if not items:
+        if asked:
+            send(chat, f"Нового для дайджеста нет (новых в лентах: {res['new_today']}).")
+        return
+    rows = [[{"text": f"{n} {VOTE[o]}", "callback_data": f"d:{o}:{key(it['id'])}"} for o in VOTE]
+            for n, it in enumerate(items, 1)]
+    send(chat, digest_text(items, res["new_today"]), rows=rows, digest=[i["id"] for i in items])
+
+
+def digest_vote(cq: dict, vote: str, short: str) -> None:
+    """A vote under the digest: mark the pressed button; 👍 also sends the link's card as a reply to the digest."""
+    msg = cq["message"]
+    chat, mid = msg["chat"]["id"], msg["message_id"]
+    it = by_key(compost.Catalog(), short)
+    if not it:
+        send(chat, "⚠️ Не нашёл эту ссылку в базе", mid)
+        return
+    new = apply_vote(it, vote)
+    rows = (msg.get("reply_markup") or {}).get("inline_keyboard") or []
+    for row in rows:
+        for b in row:
+            _, o, k = b["callback_data"].split(":", 2)
+            if k == short:
+                b["text"] = ("✅ " if o == vote else "") + b["text"].removeprefix("✅ ")
+    try:
+        tg("editMessageReplyMarkup", chat_id=chat, message_id=mid, reply_markup={"inline_keyboard": rows})
+    except RuntimeError as e:  # too old to edit: the vote is recorded anyway
+        log("digest edit failed:", e)
+    if vote == "up":
+        send_card(chat, new, mid)
+
+
 def compost_cmd(*args: str, timeout: int = 1800) -> str:
     r = subprocess.run([str(COMPOST), *args], capture_output=True, text=True, timeout=timeout, cwd=ROOT)
     if r.returncode != 0:
@@ -307,16 +375,11 @@ def process(batch: list[dict]) -> None:
                 send_card(b["chat"], child, b["msg"], prefix=f"↳ {where}\n")
 
 
-def override(cq: dict, vote: str, short: str) -> None:
-    msg = cq["message"]
-    chat, mid = msg["chat"]["id"], msg["message_id"]
-    it = by_key(compost.Catalog(), short)
-    if not it:
-        send(chat, "⚠️ Не нашёл эту ссылку в базе", mid)
-        return
+def apply_vote(it: dict, vote: str) -> dict:
+    """Record the reader's vote (it is also the verdict); 👍 on a link without a card writes it. Returns the item."""
     old = it.get("verdict")
-    # 👍 keeps the model's read/summary or rescues a drop; buttons on older cards carry a verdict instead of a vote
-    answer = {"up": "ok" if old != "drop" else "summary", "down": "drop"}.get(vote, vote)
+    # 👍 keeps the model's read/summary or rescues a drop (or an untriaged digest link); older cards carry a verdict
+    answer = {"up": "ok" if old in ("read", "summary") else "summary", "down": "drop"}.get(vote, vote)
     compost_cmd("feedback", "item", it["id"], answer)  # applies the verdict and keeps it for calibration
     if vote == "up" and it["status"] == "archived":  # found in the archive and wanted: back to the wiki
         compost_cmd("keep", it["id"])
@@ -325,7 +388,18 @@ def override(cq: dict, vote: str, short: str) -> None:
     if cat.items[it["id"]]["verdict"] != "drop" and not it.get("page"):
         compost_cmd("summarize", it["id"])
         cat = compost.Catalog()
-    new = cat.items[it["id"]]
+    return cat.items[it["id"]]
+
+
+def override(cq: dict, vote: str, short: str) -> None:
+    msg = cq["message"]
+    chat, mid = msg["chat"]["id"], msg["message_id"]
+    it = by_key(compost.Catalog(), short)
+    if not it:
+        send(chat, "⚠️ Не нашёл эту ссылку в базе", mid)
+        return
+    old = it.get("verdict")
+    new = apply_vote(it, vote)
     text, buttons = card(new)
     if new["verdict"] != old:
         text += f"\n\n✅ Поменял: {VERDICT.get(old, old)} → {VERDICT[new['verdict']]}"
@@ -410,7 +484,10 @@ HELP = ("<b>Как пользоваться</b>\n\n"
         "чтобы продолжить разговор.\n"
         "⚠️ <b>Не скачалось</b> (пейволл, логин) — ответь на карточку PDF или текстом источника, сделаю конспект.\n"
         "❓ <b>Вопрос текстом</b> без ссылки — отвечу по всей базе.\n\n"
-        "/find слова — быстрый поиск по базе\n/weave — собрать новые конспекты в темы и связи\n/status — состояние базы\n\n"
+        "/find слова — быстрый поиск по базе\n/weave — собрать новые конспекты в темы и связи\n/status — состояние базы\n"
+        "/digest — дайджест из лент сейчас\n\n"
+        "☀️ <b>Утром</b> — дайджест: ссылки, которые база сама нашла в лентах по профилю. 👍 — в базу (пришлю конспект), "
+        "👎 или без ответа — нет.\n"
         "Каждую ночь база сохраняется в git, по понедельникам устаревшее уходит в архив.")
 
 
@@ -469,6 +546,9 @@ def on_message(msg: dict, pending: list, chat_pool: ThreadPoolExecutor, work_poo
         return False
     if cmd == "/weave":
         work_pool.submit(job, weave_now, chat)
+        return False
+    if cmd == "/digest":
+        work_pool.submit(job, morning, chat, True)
         return False
     if cmd.startswith("/s_"):
         it = by_key(compost.Catalog(), cmd[3:])
@@ -535,6 +615,7 @@ def run() -> None:
     log(f"bot @{me['username']} started, owner={owner or 'NOT SET'}")
     tg("setMyCommands", commands=[{"command": "find", "description": "поиск по базе"},
                                   {"command": "weave", "description": "собрать новые конспекты в темы"},
+                                  {"command": "digest", "description": "дайджест из лент сейчас"},
                                   {"command": "status", "description": "состояние базы"},
                                   {"command": "help", "description": "как пользоваться"}])
     work = ThreadPoolExecutor(max_workers=1)  # pipeline and verdict overrides: in order, they write the catalog
@@ -543,11 +624,16 @@ def run() -> None:
     last = 0.0
     offset = 0
     night = ""  # date of the last daily run; a restart runs it again, which is harmless
+    morning_of = ""  # same for the digest: a second run finds nothing new and stays silent
     while True:
         now = time.localtime()
         if owner and now.tm_hour >= NIGHTLY_HOUR and night != time.strftime("%Y-%m-%d", now):
             night = time.strftime("%Y-%m-%d", now)
             work.submit(job, nightly, owner, now.tm_wday == 0)
+        if owner and now.tm_hour >= DIGEST_HOUR and morning_of != time.strftime("%Y-%m-%d", now):
+            morning_of = time.strftime("%Y-%m-%d", now)
+            if compost.config().get("sources"):
+                work.submit(job, morning, owner)
         wait = 25 if not pending else max(1, int(DEBOUNCE - (time.time() - last)))
         try:
             updates = tg("getUpdates", http_timeout=wait + 15, timeout=wait, offset=offset,
@@ -576,9 +662,9 @@ def run() -> None:
                         tg("answerCallbackQuery", callback_query_id=cq["id"], text="Принял")
                     except RuntimeError as e:
                         log(f"callback {data}: ack failed ({e}), handling it anyway")
-                    if data.startswith("v:"):
-                        _, vote, short = data.split(":", 2)
-                        work.submit(job, override, cq, vote, short)
+                    if data.startswith(("v:", "d:")):
+                        kind, vote, short = data.split(":", 2)
+                        work.submit(job, override if kind == "v" else digest_vote, cq, vote, short)
             except Exception as e:  # noqa: BLE001
                 log("update error:", e)
         if pending and time.time() - last >= DEBOUNCE:

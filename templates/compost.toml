@@ -33,3 +33,9 @@
 # type = "hn"            # Hacker News via Algolia, no key: the front page and stories with >= min_points
 # min_points = 50
 # hours = 48             # window; it overlaps earlier runs on purpose, scout.jsonl drops repeats
+
+# The morning digest in the bot (compost digest): what scout found and scored, best first.
+# [digest]
+# min_score = 6          # scout score to be shown
+# max_items = 7          # per day
+# days = 3               # candidates older than this are not shown any more
