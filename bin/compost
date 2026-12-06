@@ -279,7 +279,7 @@ def claude_p(prompt: str, model: str, system: str, tools: str = "", resume: str 
 
 CONFIG = ROOT / "compost.toml"
 LLM_ENV = Path.home() / ".config" / "compost" / "llm.env"
-TASKS = {"triage": "claude:haiku", "summarize": "claude:sonnet", "weave": "claude:sonnet", "lint": "claude:sonnet",
+TASKS = {"scout": "claude:haiku", "triage": "claude:haiku", "summarize": "claude:sonnet", "weave": "claude:sonnet", "lint": "claude:sonnet",
          "calibrate": "claude:sonnet"}
 
 if LLM_ENV.exists():
@@ -1977,6 +1977,17 @@ READ_ONLY = {"status", "due", "report", "find"}
 SCOUT = ROOT / "scout.jsonl"
 SCOUT_DAYS = 30  # a candidate leaves scout.jsonl after this; no source window reaches that far back
 SIGNAL = {"points": "▲", "comments": "💬"}
+SCOUT_BATCH = 40  # candidates per scoring call: a title and a few signals each
+SCOUT_SCHEMA = {
+    "type": "object",
+    "properties": {"items": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"id": {"type": "string"}, "score": {"type": "integer", "minimum": 0, "maximum": 10},
+                       "why": {"type": "string"}},
+        "required": ["id", "score", "why"],
+    }}},
+    "required": ["items"],
+}
 
 
 def source_hn(cfg: dict) -> list[dict]:
@@ -2007,6 +2018,35 @@ def source_hn(cfg: dict) -> list[dict]:
 
 
 SOURCES = {"hn": source_hn}
+
+
+def score_candidates(cat: Catalog, cands: list[dict], model: str | None = None) -> float:
+    """Score candidates against the profile and the base's topics (prompts/scout.md): sets score, why, scored.
+
+    The model sees what a feed shows (title, domain, signals, a little text), not the page: this is the cheap first
+    cut over many links; the ones shown to the reader are captured and triaged in full later.
+    """
+    head = ((TOOL / "prompts" / "scout.md").read_text() + f"\n\n# Профиль читателя\n\n{(ROOT / 'profile.md').read_text()}"
+            f"\n\n# Темы базы\n\n{topics_brief(cat)}\n\n# Сегодня\n\n{TODAY}\n\n")
+
+    def one(batch: list[dict]) -> float:
+        pack = [{"id": c["id"], "source": c["source"], "type": c["type"], "title": c["title"],
+                 "domain": urllib.parse.urlsplit(c["url"]).hostname, "published": c.get("published"),
+                 "signals": c["signals"]} | ({"text": c["text"][:500]} if c.get("text") else {}) for c in batch]
+        try:
+            res, cost = llm("scout", head + f"# Кандидаты ({len(pack)})\n\n```json\n{json.dumps(pack, ensure_ascii=False, indent=1)}\n```",
+                            "Ты отбираешь для читателя ссылки из лент по его профилю.", SCOUT_SCHEMA, model)
+        except Exception as e:  # noqa: BLE001 - unscored candidates are scored on the next run
+            print(f"  ✗ оценка, пачка из {len(batch)}: {e}")
+            return 0.0
+        by_id = {c["id"]: c for c in batch}
+        for v in res["items"]:
+            if v["id"] in by_id:
+                by_id[v["id"]].update(score=v["score"], why=v["why"], scored=TODAY)
+        return cost
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return sum(pool.map(one, [cands[n:n + SCOUT_BATCH] for n in range(0, len(cands), SCOUT_BATCH)]))
 
 
 def read_scout() -> dict[str, dict]:
@@ -2046,15 +2086,21 @@ def cmd_scout(cat: Catalog, args) -> None:
                              **{k: v for k, v in c.items() if k != "url"}}
                 new.append(seen[iid])
         print(f"{name}: {len(found)} найдено, {len(new)} новых, {again} уже видели, {len(known)} уже в базе")
-        for c in sorted(new, key=lambda c: -sum(c["signals"].values()))[:args.show]:
-            sig = " ".join(f"{SIGNAL.get(k, k + ' ')}{v}" for k, v in c["signals"].items())
-            print(f"  + {sig:<12} {label(c['title'], 80)}")
         for it in known:
             print(f"  = {it['id']:<40} {it.get('verdict') or it['status']}")
     if args.dry_run:
-        return print("(--dry-run: scout.jsonl не изменён)")
+        return print("(--dry-run: без оценки, scout.jsonl не изменён)")
     cutoff = (dt.date.today() - dt.timedelta(days=SCOUT_DAYS)).isoformat()
-    SCOUT.write_text("".join(json.dumps(c, ensure_ascii=False) + "\n" for c in seen.values() if c["found"] >= cutoff))
+    seen = {i: c for i, c in seen.items() if c["found"] >= cutoff}
+    todo = [c for c in seen.values() if "score" not in c]
+    if todo:
+        print(f"оценка: {len(todo)} шт., модель {model_label('scout', args.model)}")
+        cost = score_candidates(cat, todo, args.model)
+        print(f"  ${cost:.3f}")
+        for c in sorted((c for c in todo if "score" in c), key=lambda c: -c["score"])[:args.show]:
+            sig = " ".join(f"{SIGNAL.get(k, k + ' ')}{v}" for k, v in c["signals"].items())
+            print(f"  {c['score']:>2} {sig:<12} {label(c['title'], 70)} — {c['why']}")
+    SCOUT.write_text("".join(json.dumps(c, ensure_ascii=False) + "\n" for c in seen.values()))
 
 
 # ---------------------------------------------------------------- feedback and calibration
@@ -2268,7 +2314,8 @@ def main() -> None:
     p = sub.add_parser("scout", help="collect new links from the sources in compost.toml into scout.jsonl")
     p.add_argument("names", nargs="*", help="only these sources (default: all)")
     p.add_argument("--dry-run", action="store_true", help="show what is new, remember nothing")
-    p.add_argument("--show", type=int, default=15, help="new candidates to list per source")
+    p.add_argument("--show", type=int, default=15, help="top scored candidates to list")
+    p.add_argument("--model", help="provider:model or a Claude model; default: compost.toml, else Claude")
     sub.add_parser("queue", help="regenerate wiki/queue.md")
     sub.add_parser("status", help="counts by status/type/verdict")
     p = sub.add_parser("find", help="search the base: compost find <words>; --eval checks search-eval.jsonl")
