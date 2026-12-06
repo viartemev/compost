@@ -119,3 +119,14 @@ def test_text_output_lists_score_title_and_gist(c):
     fix_scout_ids(c)
     out = digest(c, as_json=False)
     assert "дайджест: 4 из 6 непоказанных" in out and " 9 Best — о чём best" in out
+
+
+def test_a_source_can_cap_its_share_of_the_digest(c):
+    fix_scout_ids(c)
+    rows = [json.loads(x) for x in c.SCOUT.read_text().splitlines()]
+    for r in rows:
+        if r["url"].endswith(("best", "good")):
+            r["source"] = "arxiv"
+    c.SCOUT.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    c.CONFIG.write_text('[[sources]]\ntype = "hn"\n\n[[sources]]\ntype = "arxiv"\nmax_items = 1\n')
+    assert digest(c)["ids"] == [c.ids["best"], c.ids["release"], c.ids["edge"]]  # "good" is the second arxiv one

@@ -75,3 +75,8 @@ def test_a_vote_marks_its_button_and_up_sends_the_card(bot, monkeypatch):
     method, p = bot.calls[-1]
     assert method == "editMessageReplyMarkup" and p["message_id"] == 55
     assert [[x["text"] for x in r] for r in p["reply_markup"]["inline_keyboard"]] == [["1 👍", "1 👎"], ["✅ 2 👍", "2 👎"]]
+
+
+def test_a_paper_without_signals_has_a_clean_line(bot):
+    text = bot.digest_text([item("p1", "A Paper", signals={}, discussion=None)], 300)
+    assert '1. <b><a href="https://ex.org/p1">A Paper</a></b>\n' in text

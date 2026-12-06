@@ -96,7 +96,10 @@ The reverse direction: instead of waiting for links, the base looks for them. `[
 name collectors and their settings; `compost scout` runs them and keeps new candidates in `scout.jsonl` (30 days),
 skipping links the catalog already has, judged or dropped, and repeats of earlier runs. Candidates stay out of the
 catalog until they are judged. Collectors: `hn` (Hacker News via Algolia: the front page and stories with ≥
-`min_points`, window `hours`).
+`min_points`, window `hours`); `arxiv` (the arXiv RSS of `categories`: the day's new and cross-listed papers with
+abstracts, no API rate limit; nothing on weekends); `hf-papers` (Hugging Face Daily Papers: the latest papers the
+community picked, with upvotes). A paper is its arXiv abstract page whichever source brings it, so one paper from
+two sources is one candidate with both sources' signals. Any source can cap its share of a digest with `max_items`.
 
 Each new candidate is scored 0–10 against the profile and the base's topics from what the feed shows (title, domain,
 points; prompts/scout.md, task `scout`, Haiku: under a cent a day for Hacker News). `compost digest` takes the best

@@ -32,6 +32,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1989,7 +1990,7 @@ READ_ONLY = {"status", "due", "report", "find"}
 
 SCOUT = ROOT / "scout.jsonl"
 SCOUT_DAYS = 30  # a candidate leaves scout.jsonl after this; no source window reaches that far back
-SIGNAL = {"points": "▲", "comments": "💬"}
+SIGNAL = {"points": "▲", "upvotes": "▲", "comments": "💬", "stars": "★"}
 SCOUT_BATCH = 40  # candidates per scoring call: a title and a few signals each
 SCOUT_SCHEMA = {
     "type": "object",
@@ -2030,7 +2031,52 @@ def source_hn(cfg: dict) -> list[dict]:
     return out
 
 
-SOURCES = {"hn": source_hn}
+ARXIV_NEW = ("new", "cross")  # announce types of papers new to the feed; replacements are old papers updated
+
+
+def source_arxiv(cfg: dict) -> list[dict]:
+    """arXiv via its RSS feed (no key, no API rate limit): today's announcement in `categories`, with abstracts.
+
+    The feed holds only the latest announcement (none on weekends): a day the collector misses is not caught up.
+    """
+    cats = "+".join(cfg.get("categories", ["cs.AI", "cs.CL", "cs.LG", "cs.SE"]))
+    root = ET.fromstring(http_get(f"https://rss.arxiv.org/rss/{cats}")[0])
+    ns = {"arxiv": "http://arxiv.org/schemas/atom", "dc": "http://purl.org/dc/elements/1.1/"}
+    out = []
+    for item in root.iter("item"):
+        if item.findtext("arxiv:announce_type", "", ns) not in ARXIV_NEW:
+            continue
+        desc = item.findtext("description", "")
+        when = item.findtext("pubDate", "")
+        out.append({"url": item.findtext("link", "").strip(), "title": " ".join(item.findtext("title", "").split()),
+                    "text": desc.split("Abstract:", 1)[-1].strip()[:1500],
+                    "published": dt.datetime.strptime(when[:16], "%a, %d %b %Y").date().isoformat() if when else None,
+                    "signals": {}, "discussion": None})
+    return out
+
+
+def source_hf_papers(cfg: dict) -> list[dict]:
+    """Hugging Face Daily Papers (no key): the latest `limit` papers the community picked, with upvotes.
+
+    Without a date the API serves the latest days that have papers, so weekends and time zones need no care; 100
+    covers about two days. A paper is its arXiv abstract page, so it meets the same paper from the arxiv source,
+    Hacker News or the base.
+    """
+    out = []
+    for x in json.loads(http_get(f"https://huggingface.co/api/daily_papers?limit={cfg.get('limit', 100)}")[0]):
+        p = x["paper"]
+        if int(p.get("upvotes") or 0) < cfg.get("min_upvotes", 0):
+            continue
+        sig = {"upvotes": int(p.get("upvotes") or 0), "comments": int(x.get("numComments") or 0)}
+        if p.get("githubStars"):
+            sig["stars"] = int(p["githubStars"])
+        out.append({"url": f"https://arxiv.org/abs/{p['id']}", "title": " ".join((p.get("title") or "").split()),
+                    "text": (p.get("summary") or "")[:1500], "published": (p.get("publishedAt") or "")[:10] or None,
+                    "signals": sig, "discussion": f"https://huggingface.co/papers/{p['id']}"})
+    return out
+
+
+SOURCES = {"hn": source_hn, "arxiv": source_arxiv, "hf-papers": source_hf_papers}
 
 
 def score_candidates(cat: Catalog, cands: list[dict], model: str | None = None) -> float:
@@ -2045,7 +2091,7 @@ def score_candidates(cat: Catalog, cands: list[dict], model: str | None = None) 
     def one(batch: list[dict]) -> float:
         pack = [{"id": c["id"], "source": c["source"], "type": c["type"], "title": c["title"],
                  "domain": urllib.parse.urlsplit(c["url"]).hostname, "published": c.get("published"),
-                 "signals": c["signals"]} | ({"text": c["text"][:500]} if c.get("text") else {}) for c in batch]
+                 "signals": c["signals"]} | ({"text": c["text"][:1000]} if c.get("text") else {}) for c in batch]
         try:
             res, cost = llm("scout", head + f"# Кандидаты ({len(pack)})\n\n```json\n{json.dumps(pack, ensure_ascii=False, indent=1)}\n```",
                             "Ты отбираешь для читателя ссылки из лент по его профилю.", SCOUT_SCHEMA, model)
@@ -2091,8 +2137,11 @@ def cmd_scout(cat: Catalog, args) -> None:
             run.add(iid)
             if n["url"] in cat.by_url or iid in cat.items:
                 known.append(cat.items[cat.by_url.get(n["url"], iid)])
-            elif iid in seen:  # seen on an earlier run: only the signals move (points, comments)
-                seen[iid]["signals"] = c["signals"]
+            elif iid in seen:  # seen before, here or from another source: signals move, gaps fill in
+                old = seen[iid]
+                old["signals"] = old["signals"] | c["signals"]
+                for k in ("text", "discussion"):
+                    old[k] = old.get(k) or c.get(k)
                 again += 1
             else:
                 seen[iid] = {"id": iid, "url": n["url"], "type": n["type"], "source": name, "found": TODAY,
@@ -2133,8 +2182,13 @@ def cmd_digest(cat: Catalog, args) -> None:
     for c in fresh:  # the reader sent it since scout ran: it is in the base, not news
         if normalize(c["url"])["url"] in cat.by_url or c["id"] in cat.items:
             c["offered"] = TODAY
-    picks = sorted((c for c in fresh if (c.get("score") or 0) >= cfg["min_score"] and not c.get("offered")),
-                   key=lambda c: (-c["score"], -sum(c["signals"].values())))[:cfg["max_items"]]
+    caps = {s.get("name", s.get("type")): s["max_items"] for s in config().get("sources") or [] if "max_items" in s}
+    picks, per = [], Counter()
+    for c in sorted((c for c in fresh if (c.get("score") or 0) >= cfg["min_score"] and not c.get("offered")),
+                    key=lambda c: (-c["score"], -sum(c["signals"].values()))):
+        if len(picks) < cfg["max_items"] and per[c["source"]] < caps.get(c["source"], cfg["max_items"]):
+            picks.append(c)
+            per[c["source"]] += 1
     shown = []
     for c in picks:
         c["offered"] = TODAY

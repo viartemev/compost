@@ -279,8 +279,9 @@ def digest_text(items: list[dict], new_today: int) -> str:
         bits = [" ".join(f"{compost.SIGNAL.get(k, k + ' ')}{v}" for k, v in (s.get("signals") or {}).items())]
         if s.get("discussion"):
             bits.append(f'<a href="{e(s["discussion"])}">обсуждение</a>')
-        out.append(f'\n{n}. <b><a href="{e(it["url"])}">{e((it.get("title") or it["url"])[:150])}</a></b> · '
-                   + " · ".join(b for b in bits if b))
+        tail = " · ".join(b for b in bits if b)  # an arXiv paper from the feed has no signals and no discussion
+        out.append(f'\n{n}. <b><a href="{e(it["url"])}">{e((it.get("title") or it["url"])[:150])}</a></b>'
+                   + (f" · {tail}" if tail else ""))
         if it.get("gist"):
             out.append(e(it["gist"]))
         if s.get("why"):

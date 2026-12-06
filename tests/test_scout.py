@@ -139,3 +139,55 @@ def test_candidates_are_scored_once_and_a_failed_batch_waits_for_the_next_run(ba
     base.prompts.clear()
     scout(base)  # the source no longer returns the failed one, but it is still waiting for a score
     assert len(base.prompts) == 1 and '"title": "FAIL"' in base.prompts[0] and "Agents in production" not in base.prompts[0]
+
+
+RSS = """<?xml version='1.0' encoding='UTF-8'?>
+<rss xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0"><channel>
+<item><title>Agents   That Review
+ Code</title><link>https://arxiv.org/abs/2612.00001</link>
+<description>arXiv:2612.00001v1 Announce Type: new
+Abstract: We study agents that review code.</description><pubDate>Mon, 07 Dec 2026 00:00:00 -0500</pubDate>
+<arxiv:announce_type>new</arxiv:announce_type><dc:creator>A. Author, B. Author</dc:creator></item>
+<item><title>Cross-listed</title><link>https://arxiv.org/abs/2612.00002</link>
+<description>arXiv:2612.00002v1 Announce Type: cross
+Abstract: From math.OC.</description><pubDate>Mon, 07 Dec 2026 00:00:00 -0500</pubDate>
+<arxiv:announce_type>cross</arxiv:announce_type></item>
+<item><title>Old paper, new version</title><link>https://arxiv.org/abs/2203.01250</link>
+<description>arXiv:2203.01250v3 Announce Type: replace-cross
+Abstract: Old.</description><pubDate>Mon, 07 Dec 2026 00:00:00 -0500</pubDate>
+<arxiv:announce_type>replace-cross</arxiv:announce_type></item>
+</channel></rss>"""
+
+HF = [{"paper": {"id": "2612.00001", "title": "Agents That Review Code", "summary": "We study agents that review code.",
+                 "upvotes": 42, "githubStars": 7, "publishedAt": "2026-12-06T00:00:00.000Z"}, "numComments": 3},
+      {"paper": {"id": "2612.09999", "title": "Few votes", "summary": "x", "upvotes": 1}, "numComments": 0}]
+
+
+def feeds(c, monkeypatch, urls):
+    def http_get(url, timeout=30):
+        urls.append(url)
+        body = RSS.encode() if "rss.arxiv.org" in url else json.dumps(HF).encode()
+        return body, "application/xml", url
+    monkeypatch.setattr(c, "http_get", http_get)
+
+
+def test_arxiv_takes_new_and_cross_listed_papers_with_abstracts(base, monkeypatch):
+    urls = []
+    feeds(base, monkeypatch, urls)
+    got = base.source_arxiv({"categories": ["cs.AI", "cs.SE"]})
+    assert urls == ["https://rss.arxiv.org/rss/cs.AI+cs.SE"]
+    assert [(c["url"], c["title"], c["text"], c["published"]) for c in got] == [
+        ("https://arxiv.org/abs/2612.00001", "Agents That Review Code", "We study agents that review code.", "2026-12-07"),
+        ("https://arxiv.org/abs/2612.00002", "Cross-listed", "From math.OC.", "2026-12-07")]
+
+
+def test_a_paper_from_two_sources_is_one_candidate_with_both_signals(base, monkeypatch):
+    urls = []
+    feeds(base, monkeypatch, urls)
+    (base.ROOT / "compost.toml").write_text('[[sources]]\ntype = "arxiv"\n\n[[sources]]\ntype = "hf-papers"\nmin_upvotes = 5\n')
+    got = scout(base)
+    assert sorted(got) == ["a-arxiv-2612.00001", "a-arxiv-2612.00002"]  # the 1-vote paper is under min_upvotes
+    paper = got["a-arxiv-2612.00001"]
+    assert paper["source"] == "arxiv" and paper["signals"] == {"upvotes": 42, "comments": 3, "stars": 7}
+    assert paper["discussion"] == "https://huggingface.co/papers/2612.00001"
+    assert urls[1] == "https://huggingface.co/api/daily_papers?limit=100"

@@ -34,6 +34,17 @@
 # min_points = 50
 # hours = 48             # window; it overlaps earlier runs on purpose, scout.jsonl drops repeats
 
+# [[sources]]
+# type = "arxiv"         # arXiv RSS, no key: today's new and cross-listed papers, with abstracts (none on weekends)
+# categories = ["cs.AI", "cs.CL", "cs.LG", "cs.SE"]
+# max_items = 3          # any source: at most this many of its links in one digest
+
+# [[sources]]
+# type = "hf-papers"     # Hugging Face Daily Papers, no key: the latest papers the community picked, with upvotes
+# limit = 100            # about two days
+# min_upvotes = 0
+# max_items = 3
+
 # The morning digest in the bot (compost digest): what scout found and scored, best first.
 # [digest]
 # min_score = 6          # scout score to be shown
