@@ -1529,18 +1529,21 @@ def cmd_weave(cat: Catalog, args) -> None:
 
 SEARCH_STOP = {"для", "как", "что", "это", "при", "без", "или", "где", "про", "the", "and", "for", "with", "how", "what"}
 SEARCH_EVAL = ROOT / "search-eval.jsonl"  # the reader's queries with the sources they must find; `compost find --eval`
-# Cards are Russian, titles English: a Russian query word also matches its English counterpart. Root → prefix.
-SEARCH_SYNONYMS = {"оцен": "eval", "памя": "memor", "поис": "search"}  # not «агент», «код»: agent, Claude Code are in every other title
+# Cards and gists are Russian, titles English: a query word also matches its counterpart in the other language.
+# Russian root → English prefix; not «агент», «код»: agent, Claude Code are in every other title.
+SEARCH_SYNONYMS = {"оцен": "eval", "памя": "memor", "поис": "search", "кэш": "cach", "кеш": "cach",
+                   "квантиз": "quantiz"}
 
 
 def search_terms(query: str) -> list[tuple[str, ...]]:
     """Query words → prefixes that match their word forms: «оценка» → «оцен», «агенты» → «аген», «evals» → «eval»;
-    a Russian word brings its English prefix along: («оцен», «eval»)."""
+    a word brings its counterpart in the other language along: «оценка» → («оцен», «eval»), «memory» → («memo», «памя»)."""
     out = []
     for w in re.findall(r"\w+", query.lower()):
         if len(w) >= 3 and w not in SEARCH_STOP:
             p = w[:-2] if len(w) > 5 else w[:-1] if len(w) > 4 else w
-            out.append((p,) + tuple(en for ru, en in SEARCH_SYNONYMS.items() if p.startswith(ru)))
+            pair = [x for ru, en in SEARCH_SYNONYMS.items() if w.startswith((ru, en)) for x in (ru, en)]
+            out.append(tuple(dict.fromkeys([p, *pair])))
     return list(dict.fromkeys(out))
 
 

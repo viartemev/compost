@@ -32,6 +32,8 @@ ITEMS = [
     {"id": "gh-evalkit", "url": "https://github.com/acme/evalkit", "type": "github", "status": "triaged",
      "verdict": "summary", "score": 6, "title": "acme/evalkit — Evals for LLM agents",
      "gist": "Фреймворк для тестов LLM-приложений."},
+    {"id": "a-quant-ru", "url": "https://example.org/quant", "type": "article", "status": "triaged",
+     "verdict": "drop", "score": 3, "title": "Сжатие моделей", "gist": "Квантизация весов до 4 бит на Mac."},
     {"id": "a-skipped", "url": "https://example.org/skipped", "type": "article", "status": "skipped",
      "title": "zoekt mirror", "reason": "skip-hosts.txt"},
 ] + [  # filler: «агент» everywhere, so it says little on its own
@@ -85,6 +87,12 @@ def test_card_text_is_searched_without_its_links(compost):
 
 def test_russian_word_finds_its_english_counterpart(compost):
     assert ids(compost, "оценка агентов")[0] == "gh-evalkit"  # the title says «Evals», the card never says «оценка»
+
+
+def test_english_word_finds_its_russian_counterpart(compost):
+    # gists are Russian, so an English query must reach a source that never says the English word
+    assert "a-go-leaks" in ids(compost, "memory")  # «Утечки памяти»
+    assert "a-quant-ru" in ids(compost, "quantization")  # «Квантизация»
 
 
 def test_skipped_items_and_stop_words(compost):
