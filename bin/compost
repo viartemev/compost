@@ -2208,10 +2208,12 @@ def cmd_digest(cat: Catalog, args) -> None:
         if normalize(c["url"])["url"] in cat.by_url or c["id"] in cat.items:
             c["offered"] = TODAY
     caps = {s.get("name", s.get("type")): s["max_items"] for s in config().get("sources") or [] if "max_items" in s}
-    picks, per = [], Counter()
+    # the limits are per day: a second run the same day (/digest, a bot restart) only fills what is left
+    shown_today = [i["scout"]["source"] for i in cat.items.values() if (i.get("scout") or {}).get("offered") == TODAY]
+    picks, per = [], Counter(shown_today)
     for c in sorted((c for c in fresh if (c.get("score") or 0) >= cfg["min_score"] and not c.get("offered")),
                     key=lambda c: (-c["score"], -sum(c["signals"].values()))):
-        if len(picks) < cfg["max_items"] and per[c["source"]] < caps.get(c["source"], cfg["max_items"]):
+        if len(picks) + len(shown_today) < cfg["max_items"] and per[c["source"]] < caps.get(c["source"], cfg["max_items"]):
             picks.append(c)
             per[c["source"]] += 1
     shown = []

@@ -171,3 +171,10 @@ def test_up_moves_the_held_card_into_the_wiki_down_leaves_it_held(c, monkeypatch
     with redirect_stdout(io.StringIO()):
         c.cmd_summarize(cat, argparse.Namespace(ids=[], force=False, model=None, held=False))
     assert not calls  # a kept card is not written twice; held ones wait
+
+
+def test_the_limits_are_per_day(c):
+    fix_scout_ids(c)
+    c.CONFIG.write_text("[digest]\nmax_items = 2\n")
+    assert digest(c)["ids"] == [c.ids["best"], c.ids["release"]]
+    assert digest(c)["ids"] == []  # a restart or /digest the same day: today's two are already shown
