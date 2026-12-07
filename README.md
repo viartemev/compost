@@ -104,7 +104,7 @@ two sources is one candidate with both sources' signals. Any source can cap its 
 Each new candidate is scored 0–10 against the profile and the base's topics from what the feed shows (title, domain,
 points; prompts/scout.md, task `scout`, Haiku: under a cent a day for Hacker News). `compost digest` takes the best
 ones not shown yet (`[digest]`: `min_score` 6, `max_items` 7, `days` 3) into the catalog as *pending* links: captured,
-triaged and summarized into `digest/` (Sonnet, $0.05–0.1 a link), outside the wiki: no wiki card, no queue place and
+triaged and summarized into `digest/` (Sonnet, up to $0.2 a link for a paper), outside the wiki: no wiki card, no queue place and
 no bulk `summarize` until the reader's 👍. Feedback on them is marked `via: digest`, and calibration reads it as "what
 to show", not "what to keep".
 
