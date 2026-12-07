@@ -83,10 +83,11 @@ def fix_scout_ids(c):
 def test_picks_the_best_unshown_fresh_candidates_and_skips_what_the_base_has(c):
     fix_scout_ids(c)
     res = digest(c)
-    assert res == {"ids": [c.ids[i] for i in ("best", "release", "good", "edge")], "new_today": 7}
+    assert res == {"ids": [c.ids[i] for i in ("best", "good", "edge")], "new_today": 7, "skipped": 1}
     cat = c.Catalog()
     rel = cat.items[c.ids["release"]]
     assert rel["verdict"] == "drop" and rel["scout"]["offered"] == c.TODAY and rel["scout"]["score"] == 7
+    assert rel["scout"]["skipped"] == "drop" and not rel.get("page")  # triage dropped it: no card, not shown
     assert rel["scout"]["discussion"].endswith("=release") and rel["source"] == "scout:hn"
     offered = {r["url"].rsplit("/", 1)[1] for r in map(json.loads, c.SCOUT.read_text().splitlines()) if r.get("offered")}
     assert offered == {"best", "release", "good", "edge", "shown", "sent"}  # sent: in the base already, never shown
@@ -96,7 +97,7 @@ def test_picks_the_best_unshown_fresh_candidates_and_skips_what_the_base_has(c):
 def test_digest_settings_come_from_compost_toml(c):
     fix_scout_ids(c)
     c.CONFIG.write_text("[digest]\nmax_items = 2\nmin_score = 7\n")
-    assert digest(c)["ids"] == [c.ids["best"], c.ids["release"]]
+    assert digest(c)["ids"] == [c.ids["best"]]  # "release" took the second place, then triage dropped it
 
 
 def test_a_digest_link_gets_no_wiki_card_or_queue_place_until_the_readers_vote(c, monkeypatch):
@@ -127,7 +128,7 @@ def test_a_digest_link_gets_no_wiki_card_or_queue_place_until_the_readers_vote(c
 def test_text_output_lists_score_title_and_gist(c):
     fix_scout_ids(c)
     out = digest(c, as_json=False)
-    assert "дайджест: 4 из 6 непоказанных" in out and " 9 Best — о чём best" in out
+    assert "дайджест: 3 из 6 непоказанных" in out and "отсеяно триажем: 1" in out and " 9 Best — о чём best" in out
 
 
 def test_a_source_can_cap_its_share_of_the_digest(c):
@@ -138,7 +139,7 @@ def test_a_source_can_cap_its_share_of_the_digest(c):
             r["source"] = "arxiv"
     c.SCOUT.write_text("".join(json.dumps(r) + "\n" for r in rows))
     c.CONFIG.write_text('[[sources]]\ntype = "hn"\n\n[[sources]]\ntype = "arxiv"\nmax_items = 1\n')
-    assert digest(c)["ids"] == [c.ids["best"], c.ids["release"], c.ids["edge"]]  # "good" is the second arxiv one
+    assert digest(c)["ids"] == [c.ids["best"], c.ids["edge"]]  # "good" is the second arxiv one; "release" is dropped
 
 
 def test_every_shown_link_gets_a_held_card_outside_the_wiki(c):
@@ -149,7 +150,7 @@ def test_every_shown_link_gets_a_held_card_outside_the_wiki(c):
         it = cat.items[iid]
         assert it["status"] == "triaged" and it["page"].startswith("digest/") and (c.ROOT / it["page"]).exists()
         assert "**TL;DR:** коротко" in (c.ROOT / it["page"]).read_text()
-    assert cat.items[c.ids["release"]]["verdict"] == "drop"  # dropped from the base, still shown in full
+    assert c.ids["release"] not in res["ids"] and not list(c.HELD.glob("Release*"))  # triage dropped it: no card
     assert not list((c.WIKI / "sources").iterdir()) and not c.live_cards(cat)
 
 
@@ -176,5 +177,6 @@ def test_up_moves_the_held_card_into_the_wiki_down_leaves_it_held(c, monkeypatch
 def test_the_limits_are_per_day(c):
     fix_scout_ids(c)
     c.CONFIG.write_text("[digest]\nmax_items = 2\n")
-    assert digest(c)["ids"] == [c.ids["best"], c.ids["release"]]
-    assert digest(c)["ids"] == []  # a restart or /digest the same day: today's two are already shown
+    assert digest(c)["ids"] == [c.ids["best"]]  # the release was dropped by triage, so one place is left
+    assert digest(c)["ids"] == [c.ids["good"]]  # a restart or /digest the same day fills it; the cap is per day
+    assert digest(c)["ids"] == []

@@ -2198,7 +2198,7 @@ def cmd_digest(cat: Catalog, args) -> None:
     The best candidates not shown yet (score >= min_score, found in the last `days` days, at most max_items) enter
     the catalog as pending links: captured, triaged and summarized into HELD, so the bot sends each as a full card.
     The wiki gets a card on the reader's 👍; no answer or 👎 keeps it out.
-    The scout score decides what is shown; triage judges keeping, and a model release it would drop is still news.
+    The scout score picks candidates, triage has the last word: a link it drops is counted (`scout.skipped`), not shown.
     """
     cfg = DIGEST | (config().get("digest") or {})
     seen = read_scout()
@@ -2209,14 +2209,15 @@ def cmd_digest(cat: Catalog, args) -> None:
             c["offered"] = TODAY
     caps = {s.get("name", s.get("type")): s["max_items"] for s in config().get("sources") or [] if "max_items" in s}
     # the limits are per day: a second run the same day (/digest, a bot restart) only fills what is left
-    shown_today = [i["scout"]["source"] for i in cat.items.values() if (i.get("scout") or {}).get("offered") == TODAY]
+    shown_today = [i["scout"]["source"] for i in cat.items.values() if (i.get("scout") or {}).get("offered") == TODAY
+                   and not i["scout"].get("skipped")]
     picks, per = [], Counter(shown_today)
     for c in sorted((c for c in fresh if (c.get("score") or 0) >= cfg["min_score"] and not c.get("offered")),
                     key=lambda c: (-c["score"], -sum(c["signals"].values()))):
         if len(picks) + len(shown_today) < cfg["max_items"] and per[c["source"]] < caps.get(c["source"], cfg["max_items"]):
             picks.append(c)
             per[c["source"]] += 1
-    shown = []
+    shown, skipped = [], []
     for c in picks:
         c["offered"] = TODAY
         add_url(cat, c["url"], source=f"scout:{c['source']}")
@@ -2231,12 +2232,17 @@ def cmd_digest(cat: Catalog, args) -> None:
         with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
             cmd_capture(cat, ns)
             cmd_triage(cat, ns)
+            # the scout judged a title, triage read the text: a link triage drops is not shown and gets no card
+            for iid in [i for i in shown if cat.items[i].get("verdict") == "drop"]:
+                cat.items[iid]["scout"]["skipped"] = "drop"
+                shown.remove(iid)
+                skipped.append(iid)
             cmd_summarize(cat, argparse.Namespace(ids=shown, force=False, model=None, held=True))
         cat.save()
     new_today = sum(1 for c in seen.values() if c["found"] == TODAY)
     if args.json:
-        return print(json.dumps({"ids": shown, "new_today": new_today}))
-    print(f"дайджест: {len(shown)} из {len(fresh)} непоказанных за {cfg['days']} дн. (новых сегодня {new_today})")
+        return print(json.dumps({"ids": shown, "new_today": new_today, "skipped": len(skipped)}))
+    print(f"дайджест: {len(shown)} из {len(fresh)} непоказанных за {cfg['days']} дн. (новых сегодня {new_today}), отсеяно триажем: {len(skipped)}")
     for iid in shown:
         it = cat.items[iid]
         print(f"  {it['scout']['score']:>2} {label(it.get('title') or it['url'], 70)} — {it.get('gist') or it['scout']['why']}")
