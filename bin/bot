@@ -13,8 +13,8 @@
 - 👍/👎 under a card      -> feedback for calibration; 👍 on a dropped link writes its конспект
 - /weave                 -> topic pages, entities, links across the cards (compost weave), then sync
 - every night            -> compost sync (the base off this machine); on Mondays compost lint first, with a report
-- every morning          -> digest: links the base found itself (compost scout, compost digest), one message;
-                            👍 writes the card and sends it, 👎 or no answer keeps it out. /digest runs it now
+- every morning          -> digest: links the base found itself (compost scout, compost digest), a card each with
+                            its конспект; 👍 puts the card into the wiki, 👎 or no answer keeps it out. /digest runs it now
 Only TELEGRAM_OWNER_ID is served. Config: ~/.config/compost/bot.env (TELEGRAM_BOT_TOKEN, TELEGRAM_OWNER_ID).
 
   compost-bot            run (long polling) for the base in $COMPOST_HOME (default ~/compost)
@@ -186,7 +186,7 @@ def summary_md(it: dict) -> str:
 
 
 def title_lines(it: dict) -> tuple[str, str]:
-    """Linked title, and a line with type, length, date, stars."""
+    """Linked title, and a line with type, length, date, stars, feed signals."""
     e = html.escape
     head = f'<b><a href="{e(it["url"])}">{e((it.get("title") or it["url"])[:150])}</a></b>'
     bits = [TYPE.get(it["type"], it["type"])]
@@ -197,7 +197,11 @@ def title_lines(it: dict) -> tuple[str, str]:
         bits.append(str(m.get("published") or m.get("pushed"))[:10])
     if it["type"] == "github" and m.get("stars") is not None:
         bits.append(f"★{m['stars']}")
-    return head, " · ".join(bits)
+    if s := it.get("scout"):  # found by the base itself: the feed's signals and its discussion
+        bits.append(" ".join(f"{compost.SIGNAL.get(k, k + ' ')}{v}" for k, v in (s.get("signals") or {}).items()))
+        if s.get("discussion"):
+            bits.append(f'<a href="{e(s["discussion"])}">обсуждение</a>')
+    return head, " · ".join(b for b in bits if b)
 
 
 def card(it: dict) -> tuple[str, list | None]:
@@ -271,26 +275,8 @@ def nightly(chat: int, lint: bool) -> None:
 
 
 
-def digest_text(items: list[dict], new_today: int) -> str:
-    e = html.escape
-    out = [f"<b>Дайджест</b> · {len(items)} из {new_today} новых в лентах"]
-    for n, it in enumerate(items, 1):
-        s = it.get("scout") or {}
-        bits = [" ".join(f"{compost.SIGNAL.get(k, k + ' ')}{v}" for k, v in (s.get("signals") or {}).items())]
-        if s.get("discussion"):
-            bits.append(f'<a href="{e(s["discussion"])}">обсуждение</a>')
-        tail = " · ".join(b for b in bits if b)  # an arXiv paper from the feed has no signals and no discussion
-        out.append(f'\n{n}. <b><a href="{e(it["url"])}">{e((it.get("title") or it["url"])[:150])}</a></b>'
-                   + (f" · {tail}" if tail else ""))
-        if it.get("gist"):
-            out.append(e(it["gist"]))
-        if s.get("why"):
-            out.append(f"<i>{e(s['why'])}</i>")
-    return "\n".join(out)
-
-
 def morning(chat: int, asked: bool = False) -> None:
-    """The digest: what the sources brought and the profile rates, one message, a 👍/👎 pair per link.
+    """The digest: what the sources brought and the profile rates, a heading and then a card per link.
 
     Nothing worth showing: no message, unless the reader asked for it with /digest.
     """
@@ -308,32 +294,9 @@ def morning(chat: int, asked: bool = False) -> None:
         if asked:
             send(chat, f"Нового для дайджеста нет (новых в лентах: {res['new_today']}).")
         return
-    rows = [[{"text": f"{n} {VOTE[o]}", "callback_data": f"d:{o}:{key(it['id'])}"} for o in VOTE]
-            for n, it in enumerate(items, 1)]
-    send(chat, digest_text(items, res["new_today"]), rows=rows, digest=[i["id"] for i in items])
-
-
-def digest_vote(cq: dict, vote: str, short: str) -> None:
-    """A vote under the digest: mark the pressed button; 👍 also sends the link's card as a reply to the digest."""
-    msg = cq["message"]
-    chat, mid = msg["chat"]["id"], msg["message_id"]
-    it = by_key(compost.Catalog(), short)
-    if not it:
-        send(chat, "⚠️ Не нашёл эту ссылку в базе", mid)
-        return
-    new = apply_vote(it, vote)
-    rows = (msg.get("reply_markup") or {}).get("inline_keyboard") or []
-    for row in rows:
-        for b in row:
-            _, o, k = b["callback_data"].split(":", 2)
-            if k == short:
-                b["text"] = ("✅ " if o == vote else "") + b["text"].removeprefix("✅ ")
-    try:
-        tg("editMessageReplyMarkup", chat_id=chat, message_id=mid, reply_markup={"inline_keyboard": rows})
-    except RuntimeError as e:  # too old to edit: the vote is recorded anyway
-        log("digest edit failed:", e)
-    if vote == "up":
-        send_card(chat, new, mid)
+    send(chat, f"<b>Дайджест</b> · {len(items)} из {res['new_today']} новых в лентах")
+    for it in items:
+        send_card(chat, it)
 
 
 def compost_cmd(*args: str, timeout: int = 1800) -> str:
@@ -386,7 +349,8 @@ def apply_vote(it: dict, vote: str) -> dict:
         compost_cmd("keep", it["id"])
     log(f"vote {it['id']}: {vote} ({old} -> {answer})")
     cat = compost.Catalog()
-    if cat.items[it["id"]]["verdict"] != "drop" and not it.get("page"):
+    now = cat.items[it["id"]]  # a digest card has moved into the wiki by now; a card that never was is written
+    if now["verdict"] != "drop" and not now.get("page"):
         compost_cmd("summarize", it["id"])
         cat = compost.Catalog()
     return cat.items[it["id"]]
@@ -663,9 +627,9 @@ def run() -> None:
                         tg("answerCallbackQuery", callback_query_id=cq["id"], text="Принял")
                     except RuntimeError as e:
                         log(f"callback {data}: ack failed ({e}), handling it anyway")
-                    if data.startswith(("v:", "d:")):
-                        kind, vote, short = data.split(":", 2)
-                        work.submit(job, override if kind == "v" else digest_vote, cq, vote, short)
+                    if data.startswith("v:"):
+                        _, vote, short = data.split(":", 2)
+                        work.submit(job, override, cq, vote, short)
             except Exception as e:  # noqa: BLE001
                 log("update error:", e)
         if pending and time.time() - last >= DEBOUNCE:

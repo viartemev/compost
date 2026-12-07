@@ -1,6 +1,6 @@
-"""compost digest on a throwaway base: which scout candidates are shown, and that they wait for the reader's 👍.
+"""compost digest on a throwaway base: which scout candidates are shown, and that their cards wait for the reader's 👍.
 
-Capture and triage are stubbed. Run: uvx pytest tests
+Capture, triage and the model are stubbed. Run: uvx pytest tests
 """
 
 import argparse
@@ -43,7 +43,10 @@ def c(tmp_path, monkeypatch):
     def capture(cat, args):
         for it in cat.items.values():
             if it["status"] == "new":
-                it["status"] = "captured"
+                raw = mod.RAW / "article" / f"{it['id']}.md"
+                raw.parent.mkdir(parents=True, exist_ok=True)
+                raw.write_text(f"---\nurl: {it['url']}\n---\n\nТекст страницы {it['url']}\n")
+                it.update(status="captured", raw=str(raw.relative_to(tmp_path)))
 
     def triage(cat, args):  # the release would be dropped from the base, but the digest still shows it
         for it in cat.items.values():
@@ -51,8 +54,14 @@ def c(tmp_path, monkeypatch):
                 verdict = "drop" if it["url"].endswith("release") else "read" if it["url"].endswith("best") else "summary"
                 it.update(status="triaged", verdict=verdict, score=7, gist=f"о чём {it['url'][-4:]}", reason="по профилю")
 
+    def llm(task, prompt, *a, **k):  # the summarize model keeps the triage verdict
+        verdict = "drop" if "/release" in prompt else "summary"
+        return {"card": "**TL;DR:** коротко о главном.\n\n## Главное\n- тезис\n\n## Что взять себе\n- —",
+                "verdict": verdict, "score": 3 if verdict == "drop" else 7, "reason": "по профилю", "title": ""}, 0.05
+
     monkeypatch.setattr(mod, "cmd_capture", capture)
     monkeypatch.setattr(mod, "cmd_triage", triage)
+    monkeypatch.setattr(mod, "llm", llm)
     return mod
 
 
@@ -90,7 +99,7 @@ def test_digest_settings_come_from_compost_toml(c):
     assert digest(c)["ids"] == [c.ids["best"], c.ids["release"]]
 
 
-def test_a_digest_link_gets_no_card_or_queue_place_until_the_readers_vote(c, monkeypatch):
+def test_a_digest_link_gets_no_wiki_card_or_queue_place_until_the_readers_vote(c, monkeypatch):
     fix_scout_ids(c)
     digest(c)
     cat = c.Catalog()
@@ -103,7 +112,7 @@ def test_a_digest_link_gets_no_card_or_queue_place_until_the_readers_vote(c, mon
     monkeypatch.setattr(c, "llm", lambda *a, **k: calls.append(a) or ({}, 0))
     out = io.StringIO()
     with redirect_stdout(out):
-        c.cmd_summarize(cat, argparse.Namespace(ids=[best["id"]], force=False, model=None))
+        c.cmd_summarize(cat, argparse.Namespace(ids=[best["id"]], force=False, model=None, held=False))
         c.cmd_queue(cat, argparse.Namespace())
     assert "нечего конспектировать" in out.getvalue() and not calls
     assert "Best" not in (c.WIKI / "queue.md").read_text()
@@ -130,3 +139,35 @@ def test_a_source_can_cap_its_share_of_the_digest(c):
     c.SCOUT.write_text("".join(json.dumps(r) + "\n" for r in rows))
     c.CONFIG.write_text('[[sources]]\ntype = "hn"\n\n[[sources]]\ntype = "arxiv"\nmax_items = 1\n')
     assert digest(c)["ids"] == [c.ids["best"], c.ids["release"], c.ids["edge"]]  # "good" is the second arxiv one
+
+
+def test_every_shown_link_gets_a_held_card_outside_the_wiki(c):
+    fix_scout_ids(c)
+    res = digest(c)
+    cat = c.Catalog()
+    for iid in res["ids"]:
+        it = cat.items[iid]
+        assert it["status"] == "triaged" and it["page"].startswith("digest/") and (c.ROOT / it["page"]).exists()
+        assert "**TL;DR:** коротко" in (c.ROOT / it["page"]).read_text()
+    assert cat.items[c.ids["release"]]["verdict"] == "drop"  # dropped from the base, still shown in full
+    assert not list((c.WIKI / "sources").iterdir()) and not c.live_cards(cat)
+
+
+def test_up_moves_the_held_card_into_the_wiki_down_leaves_it_held(c, monkeypatch):
+    fix_scout_ids(c)
+    digest(c)
+    calls = []
+    monkeypatch.setattr(c, "llm", lambda *a, **k: calls.append(a) or ({}, 0))
+    best, edge = c.ids["best"], c.ids["edge"]
+    with redirect_stdout(io.StringIO()):
+        c.cmd_feedback(c.Catalog(), argparse.Namespace(kind="item", target=best, rest=["ok"]))
+        c.cmd_feedback(c.Catalog(), argparse.Namespace(kind="item", target=edge, rest=["drop"]))
+    cat = c.Catalog()
+    kept, dropped = cat.items[best], cat.items[edge]
+    assert kept["status"] == "ingested" and kept["page"].startswith("wiki/sources/") and kept["ingested"] == c.TODAY
+    assert (c.ROOT / kept["page"]).exists() and not list(c.HELD.glob("Best*"))
+    assert "verdict: \"summary\"" in (c.ROOT / kept["page"]).read_text() and c.live_cards(cat) == [kept]
+    assert dropped["status"] == "triaged" and dropped["page"].startswith("digest/") and (c.ROOT / dropped["page"]).exists()
+    with redirect_stdout(io.StringIO()):
+        c.cmd_summarize(cat, argparse.Namespace(ids=[], force=False, model=None, held=False))
+    assert not calls  # a kept card is not written twice; held ones wait

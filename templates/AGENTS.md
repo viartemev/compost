@@ -24,6 +24,7 @@ the prompts `prompts/triage.md`, `prompts/summarize.md`); it works on the base i
 | `wiki/log.md` | append-only chronology | `compost weave`, agent |
 | `wiki/queue.md` | "read/watch in full" list | generated: `compost queue` |
 | `wiki/_archive/` | stale source cards | `compost archive` |
+| `digest/<title>.md` | cards of digest links, out of the wiki until the reader's 👍 moves them to `wiki/sources/` | `compost digest` |
 | `profile.md` | reader's interests and calibration examples; triage and summarize read it | human, agent (calibrate) |
 | `skip-hosts.txt` | hosts never captured (e.g. corporate) | human |
 | `compost.toml` | which provider and model run each task (default: Claude Code); no keys | human |
@@ -62,7 +63,7 @@ compost lint                 # cards past review_after: keep or archive, unatten
 compost status
 compost find <words>         # keyword search (BM25 by prefix, dropped links too); --eval checks search-eval.jsonl
 compost scout [names]        # new links from the sources in compost.toml → scout.jsonl (scored), minus what the base has
-compost digest               # today's best scout candidates → catalog (pending), captured and triaged; the bot sends them
+compost digest               # today's best scout candidates → catalog (pending), captured, triaged, cards in digest/
 compost sync                 # commit the base, pull --rebase, push (one writing machine at a time)
 ```
 
@@ -74,9 +75,10 @@ link; 👍 under a card keeps it and writes its card, 👎 drops it (both via `c
 card starts a conversation about that source (full raw text in context, `claude --resume` for follow-ups); plain
 text without links is a question to the whole wiki; `/find` is keyword search; `/weave` runs `compost weave` and
 `compost sync`. Every night the bot runs `compost sync`, on Mondays `compost lint` first (see Lint). Every morning,
-when `compost.toml` has `[[sources]]`, it runs `compost scout` and `compost digest` and sends one digest message with a
-👍/👎 pair per link (`/digest` runs it now): links the base found itself. They are *pending* in the catalog (field
-`scout`): no card and no bulk `summarize` until the reader's 👍; 👎 or no answer keeps them out of the wiki.
+when `compost.toml` has `[[sources]]`, it runs `compost scout` and `compost digest` and sends a heading and a card per
+link, like any card (`/digest` runs it now): links the base found itself. They are *pending* in the catalog (field
+`scout`): their cards wait in `digest/` and no bulk `summarize` touches them; 👍 moves the card into `wiki/sources/`,
+👎 or no answer keeps it out of the wiki.
 Config: `~/.config/compost/bot.env` (never in the repo). `compost-bot install` sets up a launchd agent;
 log: `~/Library/Logs/compost-bot.log`. The bot does not ingest: wiki pages are written by an agent (below).
 

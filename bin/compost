@@ -43,6 +43,7 @@ CATALOG = ROOT / "catalog.jsonl"
 INBOX = ROOT / "inbox"
 RAW = ROOT / "raw"
 WIKI = ROOT / "wiki"
+HELD = ROOT / "digest"  # cards of digest links, out of the wiki until the reader's 👍
 REPORTS = ROOT / "reports"
 FEEDBACK = ROOT / "feedback.jsonl"  # the reader's corrections; `compost calibrate` folds them into profile.md
 TODAY = dt.date.today().isoformat()
@@ -839,9 +840,24 @@ def refresh_card_meta(it: dict) -> None:
         page.write_text(source_card(it, "").split("\n---\n", 1)[0] + "\n---\n" + body)
 
 
+def held(it: dict) -> bool:
+    """Its card was written for the digest and waits in HELD for the reader's 👍."""
+    return (it.get("page") or "").startswith(f"{HELD.name}/")
+
+
+def adopt_card(cat: Catalog, it: dict) -> None:
+    """The reader kept a digest link: its card moves from HELD into the wiki, no second summarize."""
+    page = ROOT / it["page"]
+    if not page.exists():
+        return it.update(page=None)  # nothing to move: the next summarize writes it
+    rel = card_path(cat, it)
+    page.rename(ROOT / rel)
+    it.update(page=rel, status="ingested", ingested=TODAY)
+
+
 def archive_card(it: dict) -> None:
-    """A kept item became drop: take its card out of the live wiki."""
-    if it.get("page"):
+    """A kept item became drop: take its card out of the live wiki. A held card stays held: it never was in it."""
+    if it.get("page") and not held(it):
         page = ROOT / it["page"]
         if page.exists():
             page.rename(WIKI / "_archive" / page.name)
@@ -1025,10 +1041,13 @@ def card_gaps(it: dict, card: str, verdict: str) -> list[str]:
 
 def cmd_summarize(cat: Catalog, args) -> None:
     """Write wiki/sources/<id>.md (the конспект) for kept items: claude -p with prompts/summarize.md."""
-    ids = set(args.ids)
+    ids, hold = set(args.ids), args.held
     states = ("triaged", "ingested") if args.force else ("triaged",)
-    todo = [i for i in cat.items.values() if (i["status"] in states or (i["status"] == "ingested" and i.get("gaps")))
-            and i.get("verdict") in ("read", "summary") and (not ids or i["id"] in ids) and not pending(cat, i)]
+    if hold:  # digest links: a card for the bot to send, whatever the verdict; the wiki gets it on the reader's 👍
+        todo = [i for i in cat.items.values() if i["id"] in ids and i["status"] == "triaged" and pending(cat, i)]
+    else:
+        todo = [i for i in cat.items.values() if (i["status"] in states or (i["status"] == "ingested" and i.get("gaps")))
+                and i.get("verdict") in ("read", "summary") and (not ids or i["id"] in ids) and not pending(cat, i)]
     if not todo:
         print("нечего конспектировать")
         return
@@ -1067,7 +1086,7 @@ def cmd_summarize(cat: Catalog, args) -> None:
                         change = f"  {it['verdict']} {it.get('score')} → {res['verdict']} {res['score']}"
                     it.update(verdict=res["verdict"], score=res["score"], reason=res["reason"],
                               triage=it.get("triage") or [it["verdict"], it.get("score")])
-                if it["verdict"] == "drop":
+                if it["verdict"] == "drop" and not hold:
                     archive_card(it)
                     print(f"  🗑 {it['id']:<40}{change}")
                     return
@@ -1075,10 +1094,15 @@ def cmd_summarize(cat: Catalog, args) -> None:
                 it["title"] = res["title"].strip()
             with cat.lock:  # a rewrite keeps its file; a new card is named by its title
                 rel = it["page"] if (it.get("page") or "").startswith("wiki/sources/") else card_path(cat, it)
+                if hold:
+                    rel = f"{HELD.name}/{Path(rel).name}"
                 it.update(page=rel)
+            (ROOT / rel).parent.mkdir(exist_ok=True)
             (ROOT / rel).write_text(source_card(it, res["card"], sources))
             with cat.lock:  # a card that still misses sections is written, and the next `summarize` retries it
-                it.update(status="ingested", ingested=TODAY, gaps=gaps)
+                it.update(gaps=gaps)
+                if not hold:  # a held card joins the wiki on the reader's 👍 (adopt_card)
+                    it.update(status="ingested", ingested=TODAY)
                 if not gaps:
                     it.pop("gaps")
                 it.pop("entities", None)  # a new text: weave reads it again and re-weaves its topics
@@ -2172,7 +2196,8 @@ def cmd_digest(cat: Catalog, args) -> None:
     """Pick today's digest from scout.jsonl and get it ready to show.
 
     The best candidates not shown yet (score >= min_score, found in the last `days` days, at most max_items) enter
-    the catalog as pending links: captured and triaged for a gist of the page, but no card until the reader's 👍.
+    the catalog as pending links: captured, triaged and summarized into HELD, so the bot sends each as a full card.
+    The wiki gets a card on the reader's 👍; no answer or 👎 keeps it out.
     The scout score decides what is shown; triage judges keeping, and a model release it would drop is still news.
     """
     cfg = DIGEST | (config().get("digest") or {})
@@ -2204,6 +2229,7 @@ def cmd_digest(cat: Catalog, args) -> None:
         with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
             cmd_capture(cat, ns)
             cmd_triage(cat, ns)
+            cmd_summarize(cat, argparse.Namespace(ids=shown, force=False, model=None, held=True))
         cat.save()
     new_today = sum(1 for c in seen.values() if c["found"] == TODAY)
     if args.json:
@@ -2262,6 +2288,8 @@ def cmd_feedback(cat: Catalog, args) -> None:
                     it["verdict"] = "summary"
             else:
                 sys.exit(f"не понял ответ: {answer}")
+            if held(it) and it["verdict"] != "drop":
+                adopt_card(cat, it)
             refresh_card_meta(it)
             cat.save()
             cmd_queue(cat, args)
@@ -2411,6 +2439,7 @@ def main() -> None:
     p.add_argument("ids", nargs="*", help="only these (default: all triaged read/summary)")
     p.add_argument("--model", help="provider:model or a Claude model; default: compost.toml, else Claude")
     p.add_argument("--force", action="store_true", help="rewrite existing cards too (prompt changes)")
+    p.add_argument("--held", action="store_true", help="digest links (given ids): cards into digest/, not the wiki")
     p = sub.add_parser("weave", help="entities, topic pages, links and index across the cards")
     p.add_argument("--model", help="provider:model or a Claude model; default: compost.toml, else Claude")
     p.add_argument("--regroup", action="store_true", help="re-cut the topics of the whole base first")

@@ -1,4 +1,4 @@
-"""The bot's morning digest: the message, silence on an empty day, and votes under it. Telegram and compost
+"""The bot's morning digest: a heading and a card per link, silence on an empty day. Telegram and compost
 subprocesses are stubbed.
 
 Run: uvx pytest tests
@@ -42,16 +42,24 @@ def answer(b, monkeypatch, ids, new_today=40):
                         if a[0] == "digest" else "")
 
 
-def test_the_digest_is_one_message_with_a_vote_pair_per_link(bot, monkeypatch):
+def test_the_digest_is_a_heading_and_a_card_per_link(bot, monkeypatch):
     answer(bot, monkeypatch, ["a1", "b2"])
     bot.morning(7)
-    [m] = bot.sent
-    assert m["text"].startswith("<b>Дайджест</b> · 2 из 40 новых в лентах")
-    assert '1. <b><a href="https://ex.org/a1">Agents &amp; &lt;evals&gt;</a></b> · ▲120 💬30 · ' in m["text"]
-    assert '<a href="https://news.ycombinator.com/item?id=a1">обсуждение</a>' in m["text"]
-    assert "Что внутри\n<i>почему a1</i>" in m["text"] and "<i>релиз модели</i>" in m["text"]
-    assert [[x["text"] for x in r] for r in m["rows"]] == [["1 👍", "1 👎"], ["2 👍", "2 👎"]]
-    assert m["rows"][1][0]["callback_data"] == f"d:up:{bot.key('b2')}" and m["ctx"] == {"digest": ["a1", "b2"]}
+    head, a1, b2 = bot.sent
+    assert head["text"] == "<b>Дайджест</b> · 2 из 40 новых в лентах"
+    assert a1["text"].startswith('<b><a href="https://ex.org/a1">Agents &amp; &lt;evals&gt;</a></b>\nстатья · ▲120 💬30 · ')
+    assert '<a href="https://news.ycombinator.com/item?id=a1">обсуждение</a>' in a1["text"]
+    assert a1["ctx"] == {"id": "a1"} and b2["ctx"] == {"id": "b2"}
+
+
+def test_a_digest_card_carries_its_held_summary_and_the_usual_votes(bot, tmp_path):
+    (tmp_path / "digest").mkdir()
+    (tmp_path / "digest" / "Qwen5.md").write_text("---\nid: b2\n---\n\n# Qwen5\n\n**TL;DR:** Новая модель.\n\n"
+                                                  "## Главное\n- открытые веса\n\n## Связи\n\n- —\n")
+    it = item("b2", "Qwen5") | {"page": "digest/Qwen5.md", "reason": "по профилю"}
+    text, buttons = bot.card(it)
+    assert "<b>TL;DR:</b> Новая модель." in text and "• открытые веса" in text and "Связи" not in text
+    assert [b["callback_data"] for b in buttons] == [f"v:up:{bot.key('b2')}", f"v:down:{bot.key('b2')}"]
 
 
 def test_an_empty_day_is_silent_unless_asked(bot, monkeypatch):
@@ -62,21 +70,6 @@ def test_an_empty_day_is_silent_unless_asked(bot, monkeypatch):
     assert bot.sent[0]["text"] == "Нового для дайджеста нет (новых в лентах: 12)."
 
 
-def test_a_vote_marks_its_button_and_up_sends_the_card(bot, monkeypatch):
-    votes, cards = [], []
-    monkeypatch.setattr(bot, "apply_vote", lambda it, vote: votes.append((it["id"], vote)) or it)
-    monkeypatch.setattr(bot, "send_card", lambda chat, it, reply_to=None, prefix="": cards.append((it["id"], reply_to)))
-    rows = [[{"text": f"{n} {bot.VOTE[o]}", "callback_data": f"d:{o}:{bot.key(i)}"} for o in bot.VOTE]
-            for n, i in ((1, "a1"), (2, "b2"))]
-    cq = {"message": {"chat": {"id": 7}, "message_id": 55, "reply_markup": {"inline_keyboard": rows}}}
-    bot.digest_vote(cq, "down", bot.key("b2"))
-    bot.digest_vote(cq, "up", bot.key("b2"))  # changed the mind: the mark moves
-    assert votes == [("b2", "down"), ("b2", "up")] and cards == [("b2", 55)]
-    method, p = bot.calls[-1]
-    assert method == "editMessageReplyMarkup" and p["message_id"] == 55
-    assert [[x["text"] for x in r] for r in p["reply_markup"]["inline_keyboard"]] == [["1 👍", "1 👎"], ["✅ 2 👍", "2 👎"]]
-
-
 def test_a_paper_without_signals_has_a_clean_line(bot):
-    text = bot.digest_text([item("p1", "A Paper", signals={}, discussion=None)], 300)
-    assert '1. <b><a href="https://ex.org/p1">A Paper</a></b>\n' in text
+    _, sub = bot.title_lines(item("p1", "A Paper", signals={}, discussion=None))
+    assert sub == "статья"

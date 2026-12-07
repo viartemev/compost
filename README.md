@@ -103,9 +103,10 @@ two sources is one candidate with both sources' signals. Any source can cap its 
 
 Each new candidate is scored 0–10 against the profile and the base's topics from what the feed shows (title, domain,
 points; prompts/scout.md, task `scout`, Haiku: under a cent a day for Hacker News). `compost digest` takes the best
-ones not shown yet (`[digest]`: `min_score` 6, `max_items` 7, `days` 3) into the catalog as *pending* links: captured
-and triaged for a gist, but no card, no queue place and no bulk `summarize` until the reader's 👍. Feedback on them is
-marked `via: digest`, and calibration reads it as "what to show", not "what to keep".
+ones not shown yet (`[digest]`: `min_score` 6, `max_items` 7, `days` 3) into the catalog as *pending* links: captured,
+triaged and summarized into `digest/` (Sonnet, $0.05–0.1 a link), outside the wiki: no wiki card, no queue place and
+no bulk `summarize` until the reader's 👍. Feedback on them is marked `via: digest`, and calibration reads it as "what
+to show", not "what to keep".
 
 ## Telegram bot
 
@@ -115,8 +116,9 @@ and summary; 👍 keeps a source (writes its card if missing), 👎 drops it, bo
 to a card to discuss the source, or to a failed link's card with its PDF or text to capture it from that; plain text is a question to the whole base; `/find` is keyword search; `/weave`
 rebuilds topics and links. Every night the bot syncs the base; on Mondays it runs `compost lint` first.
 When `compost.toml` has `[[sources]]`, every morning at 9 the bot runs `compost scout` and `compost digest` and sends
-one digest message: the best new links with a gist each and a 👍/👎 pair per link (`/digest` runs it now). 👍 writes
-the link's card and sends it; 👎 or no answer keeps it out of the wiki. Nothing worth showing: no message.
+a heading and then a card per link, the same card a sent link gets: verdict, конспект, 👍/👎, reply to discuss
+(`/digest` runs it now). 👍 moves the card into the wiki; 👎 or no answer keeps it out. Nothing worth showing: no
+message.
 
 ## Wiki
 
